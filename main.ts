@@ -84,8 +84,9 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 const top = board.slice(0, 3).map((r) => `${r.rank}. ${r.name} $${r.implied_value_usd.toLocaleString('en-US')}`).join('; ');
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: OLS on ${report.calibrationN} launched protocols, in-sample R2 ${report.fit.r2.toFixed(3)}, holdout R2 ${report.holdout.r2_ab.toFixed(3)} / ${report.holdout.r2_ba.toFixed(3)}\n` +
+    `token radar: logTVL-only OLS on ${report.calibrationN} launched protocols, in-sample R2 ${report.fit.r2.toFixed(3)}, holdout R2 ${report.holdout.r2_ab.toFixed(3)} / ${report.holdout.r2_ba.toFixed(3)}, forward R2 ${report.forward.r2.toFixed(3)}, blind miss x${report.blindVsStarter.toFixed(2)} vs starter\n` +
     `token radar: top: ${top}\n` +
     `token radar: ${radar.set_aside_size} pre-token protocols set aside as wrapped / staked / bridged products of a token that may already trade — not launch candidates, listed in data.js as setAside\n` +
+    `token radar: integrity: ${radar.integrity.board} board + ${radar.integrity.setAside} set aside + ${radar.integrity.live} live + ${radar.integrity.notRankable} not rankable = ${radar.integrity.total} of ${snapshot.protocols.length}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')}, ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
