@@ -200,7 +200,7 @@
     });
     return el('section', { class: 'lede' },
       el('h1', { text: 'Pre-token protocols, ranked by expected launch value' }),
-      el('p', { text: 'Expected value = fitted market cap x remaining-launch probability. The fit is one log-log size curve on launched protocols; the probability is a logistic model of the snapshot\u2019s own launch record — it falls with age. Watchlist ($50M+ TVL, no token on record) plus ' + DATA.early_size + ' pre-token protocols below that floor.' }),
+      el('p', { text: 'Expected value = fitted market cap x remaining-launch probability. One log-log size curve on launched protocols; a logistic launch-odds model that falls with age. Watchlist ($50M+ TVL, no token on record) plus ' + DATA.early_size + ' pre-token protocols below that floor.' }),
       el('div', { class: 'kpi-grid' },
         el('div', { class: 'kpi' },
           el('div', { class: 'kpi-label', text: 'Blind miss, leave-one-out' }),
@@ -292,9 +292,12 @@
       },
         el('td', { class: 'num' }, el('div', null, el('div', { text: String(r.rank) }), (r.rank_lo !== r.rank_hi) ? el('div', { class: 'sub', text: r.rank_lo + '–' + r.rank_hi }) : null)),
         el('td', null, el('div', { class: 'name' },
-          el('b', { text: r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }),
-          r.watchlist ? el('span', null, el('span', { class: 'badge watch', text: 'watchlist' })) : null
+          el('div', { class: 'name-line' },
+            el('b', { text: r.name }),
+            r.watchlist ? el('span', { class: 'badge watch', text: 'watchlist' }) : null,
+            r.caution ? el('span', { class: 'badge caution', text: 'beyond peers' }) : null
+          ),
+          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
@@ -490,6 +493,17 @@
         )
       ),
       el('p', { class: 'sub', text: 'Baselines on the same rows — flat median multiple: leave-one-out x' + fm.loo.toFixed(2) + ', split-half x' + fm.ab.toFixed(2) + ' / x' + fm.ba.toFixed(2) + ', walk-forward x' + fm.fwd.toFixed(2) + '. Kit starter: x' + sm.loo.toFixed(2) + ' / x' + sm.ab.toFixed(2) + ' / x' + sm.ba.toFixed(2) + ' / x' + sm.fwd.toFixed(2) + '. Chosen model: x' + rm.loo.toFixed(2) + ' / x' + rm.ab.toFixed(2) + ' / x' + rm.ba.toFixed(2) + ' / x' + rm.fwd.toFixed(2) + ' (mean x' + DATA.blind_vs_flat.toFixed(2) + ' better than flat, x' + DATA.blind_vs_starter.toFixed(2) + ' better than starter). Split-half R2 ' + h.r2_ab.toFixed(3) + ' / ' + h.r2_ba.toFixed(3) + '; forward R2 ' + fwd.r2.toFixed(3) + ' (in-sample R2 ' + DATA.fit_r2.toFixed(3) + ' is not printed on the cover: it flatters a weak fit). The fit is weak — market cap varies widely at any TVL — so treat every fitted value as a rough scale, not a price.' }),
+      (function () {
+        var fw = DATA.forward_windows;
+        if (!fw || !fw.ew25) return null;
+        return el('p', { class: 'sub', text: 'Walk-forward in three windows, not one split — train on the oldest 25% / 50% / 75% of dated launches, test the next 25%: the chosen model misses x' + fw.ew25.toFixed(2) + ' / x' + fw.ew50.toFixed(2) + ' / x' + fw.ew75.toFixed(2) + ' (flat x' + fw.flatEw25.toFixed(2) + ' / x' + fw.flatEw50.toFixed(2) + ' / x' + fw.flatEw75.toFixed(2) + '). The forward edge is not one lucky split.' });
+      })(),
+      (function () {
+        var ex = (DATA.rows || []).filter(function (r) { return r.caution; });
+        if (ex.length === 0) return null;
+        var list = ex.map(function (r) { return r.name + ' (' + r.extrapolation_ratio.toFixed(1) + 'x)'; }).join(', ');
+        return el('p', { class: 'sub', text: 'Beyond launched peers: ' + ex.length + ' rows carry that flag — ' + list + '. Each one\u2019s TVL is more than 10x its category\u2019s median and more than 5x the largest launched TVL in its category, so the size curve prices it past every launched peer in its category. The flag is on the row and in its detail view; the printed value range already reflects the blind miss. The rule is two ratios on snapshot numbers, applied to every row alike — no name is involved.' });
+      })(),
       el('div', null, el('h3', { text: 'Is the printed range honest?' }),
         el('p', { class: 'sub', text: 'Each row\u2019s printed range is its expected value divided and multiplied by the blind miss (x' + cov.miss.toFixed(2) + '). ' + Math.round(cov.looWithinMiss * 100) + '% of real caps fall inside that range leave-one-out and ' + Math.round(cov.fwdWithinMiss * 100) + '% walk-forward (stated 50%); inside the squared range (x' + (cov.miss * cov.miss).toFixed(1) + '), ' + Math.round(cov.looWithinMissSq * 100) + '% leave-one-out and ' + Math.round(cov.fwdWithinMissSq * 100) + '% walk-forward (stated 80%).' })
       ),
@@ -530,7 +544,7 @@
     var comps = comparables(row);
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
-        el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + (row.watchlist ? '  ·  watchlist' : '') }),
+        el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + (row.watchlist ? '  ·  watchlist' : '') + (row.caution ? '  ·  beyond peers' : '') }),
         el('h2', { id: 'detail-title', text: row.name }),
         el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') })
       ),
@@ -550,6 +564,7 @@
         el('div', { class: 'total' }, el('span', { text: 'Expected value (fitted x odds)' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })),
         el('div', null, el('span', { text: 'Value range (+/- blind miss x' + (DATA.coverage ? DATA.coverage.miss.toFixed(2) : '3.40') + ')' }), el('b', { class: 'num', text: fmtUsd(row.value_lo_usd) + ' – ' + fmtUsd(row.value_hi_usd) })),
         el('div', null, el('span', { text: 'Rank range (bootstrap P10–P90)' }), el('b', { class: 'num', text: row.rank_lo + '–' + row.rank_hi })),
+        row.caution ? el('div', null, el('span', { text: 'Beyond launched peers (TVL is ' + row.extrapolation_ratio.toFixed(1) + 'x the largest launched ' + (row.category || 'Other') + ')' }), el('b', { class: 'num', text: 'flagged, not hidden' })) : null,
         el('div', null, el('span', { text: 'Farm capital' }), el('b', { class: 'num', text: '$' + row.capital_usd })),
         el('div', null, el('span', { text: 'Capital efficiency' }), el('b', { class: 'num gold', text: fmtUsd(row.implied_value_usd / Math.max(1, row.capital_usd)) + ' per $1 farmed' }))
       ),

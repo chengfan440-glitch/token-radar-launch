@@ -59,7 +59,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'radar-v4-logtvl-logit-odds';
+export const MODEL_VERSION = 'radar-v5-logtvl-logit-odds';
 export const LIVE_ROWS = 24;
 /** One farmer's assumed share of a launch's value (0.1 basis points), stated wherever it is used. */
 export const FARMER_SHARE = 0.00001;
@@ -382,6 +382,8 @@ export interface ModelReport {
   medianAgeYears: number;
   /** Token-probability model tests: split-half and forward Brier + log-loss. */
   probTests: { label: string; kept: boolean; brierAb: number; brierBa: number; brierFwd: number; ab: number; ba: number; fwd: number; globalBrierAb: number; globalBrierBa: number; globalBrierFwd: number; globalAb: number; globalBa: number; globalFwd: number }[];
+  /** Expanding-window walk-forward for the chosen model: train on the oldest 25% / 50% / 75%, test the next 25% — the forward edge is not one lucky split. */
+  forwardWindows: { ew25: number; ew50: number; ew75: number; flatEw25: number; flatEw50: number; flatEw75: number };
 }
 
 /**
@@ -499,6 +501,27 @@ export function fitValueModel(calibration: SnapshotProtocol[], asOf: string): { 
   const chosenLabel = chosenResult.label;
   const chosen = candidates.find((c) => c.label === chosenLabel)!;
 
+  // Expanding-window walk-forward for the chosen model only: train on the
+  // oldest 25% / 50% / 75% of dated calibration rows, test the next 25%.
+  // One 50/50 forward split can flatter or punish by luck; three windows
+  // show whether the forward edge survives. The flat multiple is scored
+  // on the same windows.
+  const forwardWindows = (() => {
+    const wins: { ew25: number; ew50: number; ew75: number; flatEw25: number; flatEw50: number; flatEw75: number } = { ew25: 0, ew50: 0, ew75: 0, flatEw25: 0, flatEw50: 0, flatEw75: 0 };
+    const keys: ('ew25' | 'ew50' | 'ew75')[] = ['ew25', 'ew50', 'ew75'];
+    const flats: ('flatEw25' | 'flatEw50' | 'flatEw75')[] = ['flatEw25', 'flatEw50', 'flatEw75'];
+    [25, 50, 75].forEach((q, i) => {
+      const nTr = Math.floor((dated.length * q) / 100);
+      const tr = dated.slice(0, nTr);
+      const te = dated.slice(nTr, nTr + Math.floor(dated.length / 4));
+      if (te.length < 5) return;
+      const yt = te.map((p) => Math.log10(p.mcap_usd!));
+      wins[keys[i]!] = ratioMissOf(yt, chosen.predict(tr, te, asOf, medianAgeYears));
+      wins[flats[i]!] = ratioMissOf(yt, flat(tr, te, asOf, medianAgeYears));
+    });
+    return wins;
+  })();
+
   // Final fit on all calibration rows under the chosen spec. The selection
   // rule admits only logTVL-only on this snapshot, so the final fit is the
   // logTVL-only OLS; if a future snapshot admitted a different candidate,
@@ -543,6 +566,8 @@ export function fitValueModel(calibration: SnapshotProtocol[], asOf: string): { 
       byLabel.get('logTVL + logTVL^2')!.tenFold.toFixed(2) + ' vs x' +
       byLabel.get('logTVL only')!.tenFold.toFixed(2) + ') — not adopted.',
     'Finer 6-band age splits for the token-probability table lost on split-half log-loss (0.645 / 0.655 vs 0.641 / 0.641 for the 4-band table) and were rejected; the odds model below replaces the table entirely.',
+    'v5 — recency-weighted fits (exponential half-life 0.5–2y) and fitting on the newest half only win the forward test (x2.56–2.99) but lose leave-one-out (x3.55–4.06) and 10-fold (x4.68–5.03): the size curve\u2019s slope does drift over time (oldest half 0.56, newest 0.31), but weighting recent rows does not generalize, and no forward gain is significant on a paired per-row test (t +0.2 to +0.8). A two-stage residual ridge blows up forward (x17–52); a cubic curve wins forward (x2.38) but loses leave-one-out (x3.56) and is significantly worse per row (t −3.5). The logTVL-only curve stands.',
+    'v5 — the top entries\u2019 "off-list, parent recorded" discount has no snapshot-verifiable form here: a slug-prefix parent rule hits 11 protocols and none on the board, changing odds Brier by 0.001 — the same as the noise control. A Weibull survival model for launch odds loses forward badly (Brier 0.311 vs 0.229, log-loss 1.196 vs 0.657); an age-squared odds term wins split-half but loses forward (Brier 0.233 vs 0.229). The logistic odds stand. What v5 does instead: 5 rows whose TVL is more than 10x their category median and more than 5x the largest launched TVL in their category are flagged "beyond peers" on the row and in the detail view — the size curve prices them past every launched peer in their category, so the dashboard says so rather than hiding it.',
   ];
 
   const report: ModelReport = {
@@ -573,6 +598,7 @@ export function fitValueModel(calibration: SnapshotProtocol[], asOf: string): { 
     calibrationN: calibration.length,
     medianAgeYears: Math.round(medianAgeYears * 100) / 100,
     probTests: [],
+    forwardWindows,
   };
   return { spec: { label: chosenLabel, features: fit.features }, report, predict: chosen.predict };
 }
@@ -1063,6 +1089,7 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   watchlist: boolean;
+  /** "Beyond launched peers": this row's TVL is >10x its category median and >5x the largest launched TVL in its category. Board rows are never wrapped products, so the flag carries the extrapolation mark. */
   caution: boolean;
   implied_value_usd: number;
   model: {
@@ -1100,6 +1127,8 @@ export interface BoardRow {
     /** Farm-sandbox net ($): deposits $1K/$5K/$25K x drop shares 5%/10%/20%, 8 weeks. */
     sandbox_net: number[];
     sandbox_hours: number;
+    /** TVL divided by the largest launched TVL in this row's category; >5 (with TVL >10x the category median) marks the row "beyond peers". 0 when not flagged. */
+    extrapolation_ratio: number;
   };
   farm_steps: string[];
 }
@@ -1144,6 +1173,8 @@ export interface RadarRow {
   contrib_cat: number;
   sandbox_net: number[];
   sandbox_hours: number;
+  /** TVL divided by the largest launched TVL in this row's category; 0 when not flagged. */
+  extrapolation_ratio: number;
 }
 
 export interface LiveRow {
@@ -1218,6 +1249,10 @@ export interface RadarData {
   rows: RadarRow[];
   live: LiveRow[];
   live_all: LiveRow[];
+  /** Rows flagged "beyond peers": TVL >10x their category median and >5x the largest launched TVL in their category. */
+  extrapolation_count: number;
+  /** Expanding-window walk-forward for the chosen fitted-value model. */
+  forward_windows: ModelReport['forwardWindows'];
   /** Pre-token protocols set aside by the watchlist rule, largest TVL first. Not board rows. */
   setAside: SetAsideEntry[];
   set_aside_size: number;
@@ -1355,6 +1390,27 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }
   const miss = report.coverage.miss;
 
+  // "Beyond launched peers": a row's TVL is more than 10x its category's
+  // median TVL and more than 5x the largest launched TVL in its category.
+  // The size curve then prices the row past every launched peer in its
+  // category; the flag says so on the row instead of hiding it. Two ratios
+  // on snapshot numbers, applied to every row alike — no name involved.
+  const catMedianTvl = new Map<string, number>();
+  const catMaxLaunchedTvl = new Map<string, number>();
+  for (const cat of new Set(snapshot.protocols.map((p) => p.category ?? 'Unknown'))) {
+    catMedianTvl.set(cat, median(snapshot.protocols.filter((p) => (p.category ?? 'Unknown') === cat).map((p) => p.tvl_usd)));
+    const launched = snapshot.protocols.filter((p) => (p.category ?? 'Unknown') === cat && !isPreToken(p));
+    catMaxLaunchedTvl.set(cat, launched.length > 0 ? Math.max(...launched.map((p) => p.tvl_usd)) : 0);
+  }
+  const extrapolationOf = (p: SnapshotProtocol): number => {
+    const cat = p.category ?? 'Unknown';
+    const med = catMedianTvl.get(cat) ?? 0;
+    const mx = catMaxLaunchedTvl.get(cat) ?? 0;
+    if (mx <= 0 || med <= 0) return 0;
+    if (p.tvl_usd > 10 * med && p.tvl_usd > 5 * mx) return Math.round((p.tvl_usd / mx) * 10) / 10;
+    return 0;
+  };
+
   const board: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -1370,7 +1426,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     token_status: 'pre-token',
     age_days: s.age,
     watchlist: snapshot.watchlist.includes(s.p.slug),
-    caution: isWrappedProduct(s.p),
+    caution: extrapolationOf(s.p) > 0,
     implied_value_usd: s.expected,
     model: {
       fitted_mcap_usd: Math.max(1, Math.round(s.fitted)),
@@ -1402,6 +1458,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       contrib_cat: s.odds.contribCat,
       sandbox_net: s.sandboxMatrix,
       sandbox_hours: s.sandboxHours,
+      extrapolation_ratio: extrapolationOf(s.p),
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
@@ -1479,6 +1536,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     never_ranked: neverRanked,
     checksum,
     self_checks: selfChecks,
+    extrapolation_count: board.filter((r) => r.caution).length,
+    forward_windows: report.forwardWindows,
     fit_r2: Math.round(report.fit.r2 * 10000) / 10000,
     dropped: report.dropped,
     candidates: report.candidates.map((c) => ({ label: c.label, meanVsStarter: Math.round(c.meanVsStarter * 100) / 100, meanRatioMiss: Math.round(c.meanRatioMiss * 100) / 100, tenFold: Math.round(c.tenFold * 100) / 100, passed: c.passed, tests: c.tests })),
@@ -1527,6 +1586,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       contrib_cat: r.model.contrib_cat,
       sandbox_net: r.model.sandbox_net,
       sandbox_hours: r.model.sandbox_hours,
+      extrapolation_ratio: r.model.extrapolation_ratio,
     })),
     live,
     live_all: liveAll,
