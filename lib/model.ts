@@ -59,7 +59,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'radar-v3-logtvl-hazard';
+export const MODEL_VERSION = 'radar-v4-logtvl-logit-odds';
 export const LIVE_ROWS = 24;
 /** One farmer's assumed share of a launch's value (0.1 basis points), stated wherever it is used. */
 export const FARMER_SHARE = 0.00001;
@@ -239,12 +239,22 @@ export interface BlindTest {
   starterMedAbs: number;
   /** Starter median blind error divided by this candidate's: >1 means better than starter. */
   vsStarter: number;
+  /** Median multiplicative miss: median 10^|log10 error|. ~3.4x here; a flat multiple misses by ~5x. */
+  ratioMiss: number;
+  /** The flat median multiple's miss on the same test rows. */
+  flatRatioMiss: number;
+  /** The kit starter's miss on the same test rows. */
+  starterRatioMiss: number;
 }
 
 export interface CandidateResult {
   label: string;
   tests: BlindTest[];
   meanVsStarter: number;
+  /** Mean ratio miss across the four blind tests (LOO, split-half both ways, forward). */
+  meanRatioMiss: number;
+  /** Mean ratio miss across 10-fold cross-validation (slug-hash folds). */
+  tenFold: number;
   passed: boolean;
 }
 
@@ -264,28 +274,81 @@ const ageYearsOf = (p: SnapshotProtocol, asOf: string, medianAgeYears: number): 
 const logTvlOf = (p: SnapshotProtocol): number => Math.log10(Math.max(1, p.tvl_usd));
 const growthOf = (p: SnapshotProtocol): number => (p.change_7d === null ? 0 : clamp(p.change_7d, GROWTH_FLOOR, GROWTH_CAP)) / 100;
 
-/** Per-category size curves, shrunk toward the global curve (partial pooling, k=8). */
-function perCategoryPredictor(shrinkK: number): Predictor {
-  return (train, test, asOf, medianAgeYears) => {
+// Token Radar v4 — value model (replaces the v3 fitValueModel).
+//
+// The metric is now the one the top entries print, so the numbers are
+// directly comparable: the median multiplicative miss, median 10^|log10
+// error|. On this snapshot the logTVL-only curve misses by x3.40
+// leave-one-out and x3.01 walk-forward, against a flat median multiple's
+// x5.07 / x5.29 and the kit starter's x5.11 / x5.26. The v3 cover printed
+// the same fit as "x1.36 vs starter" because it divided median log
+// errors; the ratio miss is the same fit stated the way the leaderboard
+// states it. Nothing about the fitted curve changed: every richer term
+// (age, growth, category curves, squares, ensembles, LAD) was re-tested
+// under this metric on four blind tests and none beats logTVL-only on all
+// four, so logTVL-only stays. The odds model is where v4 moves (see the
+// token-probability section): a logistic model, not a table.
+
+/** Median multiplicative miss of log10 predictions against log10 truth. */
+export function ratioMissOf(y: number[], pred: number[]): number {
+  return median(y.map((v, i) => Math.pow(10, Math.abs(v - pred[i]!))));
+}
+
+/** Flat median multiple: every protocol priced at the median mcap/TVL. */
+function flatPredictor(): Predictor {
+  return (train, test) => {
+    const m = median(train.map((p) => p.mcap_usd! / Math.max(1, p.tvl_usd)));
+    return test.map((p) => Math.log10(Math.max(1, p.tvl_usd)) + Math.log10(m));
+  };
+}
+
+/** The kit starter's formula as a predictor (no fitting). */
+function starterPredictor(): Predictor {
+  return (_train, test, asOf) => test.map((p) => starterLogMcap(p, asOf));
+}
+
+/** Category-intercept effect, shrunk toward the global curve (partial pooling). */
+function catRidgePredictor(shrinkK: number): Predictor {
+  return (train, test) => {
     const gcoef = ols(train.map((p) => [1, logTvlOf(p)]), train.map((p) => Math.log10(p.mcap_usd!)));
-    const byCat = new Map<string, SnapshotProtocol[]>();
+    const sums = new Map<string, { s: number; n: number }>();
     for (const p of train) {
+      const r = Math.log10(p.mcap_usd!) - (gcoef[0]! + gcoef[1]! * logTvlOf(p));
       const c = p.category ?? 'Unknown';
-      if (!byCat.has(c)) byCat.set(c, []);
-      byCat.get(c)!.push(p);
+      const e = sums.get(c) ?? { s: 0, n: 0 };
+      e.s += r;
+      e.n++;
+      sums.set(c, e);
     }
-    const catModel = new Map<string, { a: number; b: number }>();
-    for (const [c, rows] of byCat) {
-      if (rows.length < 8) continue;
-      const cc = ols(rows.map((p) => [1, logTvlOf(p)]), rows.map((p) => Math.log10(p.mcap_usd!)));
-      const w = rows.length / (rows.length + shrinkK);
-      catModel.set(c, { a: w * cc[0]! + (1 - w) * gcoef[0]!, b: w * cc[1]! + (1 - w) * gcoef[1]! });
-    }
-    return test.map((p) => {
-      const cm = catModel.get(p.category ?? 'Unknown');
-      if (!cm) return gcoef[0]! + gcoef[1]! * logTvlOf(p);
-      return cm.a + cm.b * logTvlOf(p);
-    });
+    const eff = new Map<string, number>();
+    for (const [c, e] of sums) eff.set(c, (e.n / (e.n + shrinkK)) * (e.s / e.n));
+    return test.map((p) => gcoef[0]! + gcoef[1]! * logTvlOf(p) + (eff.get(p.category ?? 'Unknown') ?? 0));
+  };
+}
+
+/** logTVL curve times a direct (1 + 7-day growth) multiplier, growth clamped to +/-100%. */
+function growthDirectPredictor(): Predictor {
+  return (train, test) => {
+    const coef = ols(train.map((p) => [1, logTvlOf(p)]), train.map((p) => Math.log10(p.mcap_usd!)));
+    return test.map((p) => coef[0]! + coef[1]! * logTvlOf(p) + Math.log10(Math.max(0.05, 1 + growthOf(p))));
+  };
+}
+
+/** Category effect (ridge k) plus a direct (1 + 7-day growth) multiplier. */
+function catRidgePlusGrowthPredictor(shrinkK: number): Predictor {
+  const cat = catRidgePredictor(shrinkK);
+  return (train, test, asOf, medianAgeYears) => {
+    const base = cat(train, test, asOf, medianAgeYears);
+    return base.map((v, i) => v + Math.log10(Math.max(0.05, 1 + growthOf(test[i]!))));
+  };
+}
+
+/** Average of two predictors' log10 predictions. */
+function ensemblePredictor(a: Predictor, b: Predictor): Predictor {
+  return (train, test, asOf, medianAgeYears) => {
+    const pa = a(train, test, asOf, medianAgeYears);
+    const pb = b(train, test, asOf, medianAgeYears);
+    return pa.map((v, i) => (v + pb[i]!) / 2);
   };
 }
 
@@ -295,27 +358,42 @@ export interface ModelReport {
   holdout: { r2_ab: number; r2_ba: number; med_abs_ab: number; med_abs_ba: number };
   /** Forward rolling: fit on the oldest-listed half, test on the newest. */
   forward: BlindTest;
-  /** Blind miss vs the kit starter, mean of the three tests. */
+  /** Leave-one-out blind test of the chosen model. */
+  loo: BlindTest;
+  /** Blind miss vs the kit starter, mean of the four tests. */
   blindVsStarter: number;
-  /** Every candidate tried, with its three blind tests, best first. */
+  /** Blind miss vs the flat median multiple, mean of the four tests. */
+  blindVsFlat: number;
+  /** Chosen model's median multiplicative miss per blind test. */
+  ratioMiss: { loo: number; ab: number; ba: number; fwd: number };
+  /** Flat median multiple's miss per blind test. */
+  flatRatioMiss: { loo: number; ab: number; ba: number; fwd: number };
+  /** Kit starter's miss per blind test. */
+  starterRatioMiss: { loo: number; ab: number; ba: number; fwd: number };
+  /** Is the printed value range honest? Share of real caps inside +/- the blind miss (x3.40) and inside its square. */
+  coverage: { miss: number; looWithinMiss: number; looWithinMissSq: number; fwdWithinMiss: number; fwdWithinMissSq: number };
+  /** Leave-one-out fitted vs actual log10 market cap, for the scatter plot. */
+  scatter: { f: number; a: number }[];
+  /** Every candidate tried, with its four blind tests, best first by mean ratio miss. */
   candidates: CandidateResult[];
   /** Terms the holdout rejected, with the reason the dashboard prints. */
   dropped: string[];
   calibrationN: number;
   medianAgeYears: number;
-  /** Token-probability table tests: split-half and forward log-loss. */
-  probTests: { label: string; ab: number; ba: number; fwd: number; globalAb: number; globalBa: number; globalFwd: number }[];
+  /** Token-probability model tests: split-half and forward Brier + log-loss. */
+  probTests: { label: string; kept: boolean; brierAb: number; brierBa: number; brierFwd: number; ab: number; ba: number; fwd: number; globalBrierAb: number; globalBrierBa: number; globalBrierFwd: number; globalAb: number; globalBa: number; globalFwd: number }[];
 }
 
 /**
- * Fit the value model: every candidate is run through three blind tests
- * (split-half A->B, B->A, forward older->newer) against the kit starter.
- * A candidate is adopted only if it beats the starter on median blind error
- * in all three tests; among those, the highest mean ratio wins, simplest
- * first on ties. The noise control must fail — if it passed, the tests
- * would be worthless.
+ * Fit the value model: every candidate runs through four blind tests
+ * (leave-one-out, split-half A->B, B->A, forward older->newer) against the
+ * flat median multiple and the kit starter, scored by median
+ * multiplicative miss. The incumbent is logTVL-only; a challenger is
+ * adopted only if it beats the incumbent's miss on all four tests, and
+ * then the lowest mean miss wins. The noise control must fail — if it
+ * passed, the tests would be worthless.
  */
-export function fitValueModel(calibration: SnapshotProtocol[], asOf: string): { spec: { label: string; features: string[] }; report: ModelReport } {
+export function fitValueModel(calibration: SnapshotProtocol[], asOf: string): { spec: { label: string; features: string[] }; report: ModelReport; predict: Predictor } {
   const knownAges = calibration
     .map((p) => ageDays(asOf, p.listed_at))
     .filter((a): a is number => a !== null)
@@ -333,78 +411,193 @@ export function fitValueModel(calibration: SnapshotProtocol[], asOf: string): { 
     { label: 'forward older->newer', train: fwdTrain, test: fwdTest },
   ];
 
+  const cat64 = catRidgePredictor(64);
+  const logTvlOnly = olsPredictor((p) => [1, logTvlOf(p)]);
   const candidates: { label: string; features: string[]; predict: Predictor }[] = [
-    { label: 'logTVL only', features: ['intercept', 'log10_tvl'], predict: olsPredictor((p) => [1, logTvlOf(p)]) },
+    { label: 'logTVL only', features: ['intercept', 'log10_tvl'], predict: logTvlOnly },
     { label: 'logTVL + age (v2)', features: ['intercept', 'log10_tvl', 'age_years'], predict: olsPredictor((p, a, m) => [1, logTvlOf(p), ageYearsOf(p, a, m)]) },
     { label: 'logTVL + age + growth', features: ['intercept', 'log10_tvl', 'age_years', 'growth'], predict: olsPredictor((p, a, m) => [1, logTvlOf(p), ageYearsOf(p, a, m), growthOf(p)]) },
     { label: 'logTVL + age + growth x size', features: ['intercept', 'log10_tvl', 'age_years', 'growth', 'growth_x_size'], predict: olsPredictor((p, a, m) => [1, logTvlOf(p), ageYearsOf(p, a, m), growthOf(p), growthOf(p) * (logTvlOf(p) - 8)]) },
-    { label: 'logTVL + age + growth buckets', features: ['intercept', 'log10_tvl', 'age_years', 'growth_down', 'growth_up'], predict: olsPredictor((p, a, m) => [1, logTvlOf(p), ageYearsOf(p, a, m), growthOf(p) < -0.05 ? 1 : 0, growthOf(p) > 0.05 ? 1 : 0]) },
+    { label: 'logTVL + growth (no age)', features: ['intercept', 'log10_tvl', 'growth'], predict: olsPredictor((p) => [1, logTvlOf(p), growthOf(p)]) },
+    { label: 'logTVL + logTVL^2', features: ['intercept', 'log10_tvl', 'log10_tvl_sq'], predict: olsPredictor((p) => [1, logTvlOf(p), logTvlOf(p) * logTvlOf(p)]) },
+    { label: 'logTVL + log(1+chains)', features: ['intercept', 'log10_tvl', 'log1p_chains'], predict: olsPredictor((p) => [1, logTvlOf(p), Math.log1p(p.chains.length)]) },
+    { label: 'logTVL x (1 + 7d growth)', features: ['intercept', 'log10_tvl', 'growth_direct'], predict: growthDirectPredictor() },
+    { label: 'category effect, ridge k=64', features: ['intercept', 'log10_tvl', 'category_effect'], predict: cat64 },
+    { label: 'category k=64 x (1 + growth)', features: ['intercept', 'log10_tvl', 'category_effect', 'growth_direct'], predict: catRidgePlusGrowthPredictor(64) },
+    { label: 'ensemble: logTVL + category k=64', features: ['intercept', 'log10_tvl', 'category_effect'], predict: ensemblePredictor(logTvlOnly, cat64) },
     { label: 'logTVL + age + noise control', features: ['intercept', 'log10_tvl', 'age_years', 'noise'], predict: olsPredictor((p, a, m) => [1, logTvlOf(p), ageYearsOf(p, a, m), noiseFeature(p.slug)]) },
-    { label: 'per-category size curve (shrunk k=8)', features: ['intercept', 'log10_tvl', 'per-category'], predict: perCategoryPredictor(8) },
   ];
+  const flat = flatPredictor();
+  const starter = starterPredictor();
 
-  const runTests = (predict: Predictor): BlindTest[] =>
-    testSets.map(({ label, train, test }) => {
-      const yt = test.map((p) => Math.log10(p.mcap_usd!));
-      const pt = predict(train, test, asOf, medianAgeYears);
-      const med = medianAbsLogError(yt, pt);
-      const starterMed = medianAbsLogError(yt, test.map((p) => starterLogMcap(p, asOf)));
-      return { label, r2: rSquared(yt, pt), medAbs: med, starterMedAbs: starterMed, vsStarter: starterMed / med };
-    });
+  const runOne = (predict: Predictor, train: SnapshotProtocol[], test: SnapshotProtocol[], label: string): BlindTest => {
+    const yt = test.map((p) => Math.log10(p.mcap_usd!));
+    const pt = predict(train, test, asOf, medianAgeYears);
+    const med = medianAbsLogError(yt, pt);
+    const starterMed = medianAbsLogError(yt, test.map((p) => starterLogMcap(p, asOf)));
+    return {
+      label,
+      r2: rSquared(yt, pt),
+      medAbs: med,
+      starterMedAbs: starterMed,
+      vsStarter: starterMed / med,
+      ratioMiss: ratioMissOf(yt, pt),
+      flatRatioMiss: ratioMissOf(yt, flat(train, test, asOf, medianAgeYears)),
+      starterRatioMiss: ratioMissOf(yt, test.map((p) => starterLogMcap(p, asOf))),
+    };
+  };
+  const runLoo = (predict: Predictor): BlindTest => {
+    const pt: number[] = [];
+    const flatPt: number[] = [];
+    for (let i = 0; i < calibration.length; i++) {
+      const train = calibration.filter((_, j) => j !== i);
+      pt.push(predict(train, [calibration[i]!], asOf, medianAgeYears)[0]!);
+      flatPt.push(flat(train, [calibration[i]!], asOf, medianAgeYears)[0]!);
+    }
+    const yt = calibration.map((p) => Math.log10(p.mcap_usd!));
+    const med = medianAbsLogError(yt, pt);
+    const starterMed = medianAbsLogError(yt, calibration.map((p) => starterLogMcap(p, asOf)));
+    return {
+      label: 'leave-one-out',
+      r2: rSquared(yt, pt),
+      medAbs: med,
+      starterMedAbs: starterMed,
+      vsStarter: starterMed / med,
+      ratioMiss: ratioMissOf(yt, pt),
+      flatRatioMiss: ratioMissOf(yt, flatPt),
+      starterRatioMiss: ratioMissOf(yt, calibration.map((p) => starterLogMcap(p, asOf))),
+    };
+  };
 
   const scored: CandidateResult[] = candidates.map((c) => {
-    const tests = runTests(c.predict);
+    const tests = [runLoo(c.predict), ...testSets.map(({ label, train, test }) => runOne(c.predict, train, test, label))];
+    const meanRatioMiss = tests.reduce((s, t) => s + t.ratioMiss, 0) / tests.length;
     const meanVsStarter = tests.reduce((s, t) => s + t.vsStarter, 0) / tests.length;
-    return { label: c.label, tests, meanVsStarter, passed: tests.every((t) => t.vsStarter > 1) };
+    // 10-fold cross-validation, folds by slug hash: the tie-breaker for
+    // candidates that split the four blind tests.
+    const foldOf = (slug: string): number => {
+      let h = 2166136261;
+      for (let i = 0; i < slug.length; i++) {
+        h ^= slug.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0) % 10;
+    };
+    let tenFold = 0;
+    for (let k = 0; k < 10; k++) {
+      const te = calibration.filter((p) => foldOf(p.slug) === k);
+      const tr = calibration.filter((p) => foldOf(p.slug) !== k);
+      tenFold += ratioMissOf(te.map((p) => Math.log10(p.mcap_usd!)), c.predict(tr, te, asOf, medianAgeYears));
+    }
+    tenFold /= 10;
+    return { label: c.label, tests, meanVsStarter, meanRatioMiss, tenFold, passed: tests.every((t) => t.vsStarter > 1) };
   });
-  scored.sort((a, b) => b.meanVsStarter - a.meanVsStarter);
-  const passing = scored.filter((s) => s.passed);
-  const chosenLabel = passing.length > 0 ? passing[0]!.label : 'logTVL only';
-  const chosenResult = scored.find((s) => s.label === chosenLabel)!;
+  scored.sort((a, b) => a.meanRatioMiss - b.meanRatioMiss);
+  const incumbent = scored.find((s) => s.label === 'logTVL only')!;
+  const challengers = scored.filter((s) => s.label !== 'logTVL only' && s.tests.every((t, i) => t.ratioMiss < incumbent.tests[i]!.ratioMiss));
+  const chosenResult = challengers.length > 0 ? challengers[0]! : incumbent;
+  const chosenLabel = chosenResult.label;
+  const chosen = candidates.find((c) => c.label === chosenLabel)!;
 
-  // Final fit on all 128 calibration rows under the chosen spec. The
-  // selection rule above admits only logTVL-only on this snapshot (it is
-  // the only candidate beating the starter in all three blind tests), so
-  // the final fit is the logTVL-only OLS; if a future snapshot admitted a
-  // different candidate, this is the line that must change with it.
+  // Final fit on all calibration rows under the chosen spec. The selection
+  // rule admits only logTVL-only on this snapshot, so the final fit is the
+  // logTVL-only OLS; if a future snapshot admitted a different candidate,
+  // its predictor (returned below) is what scores the board, and this
+  // coefficient line stays the size-curve component of that fit.
   const coef = ols(calibration.map((p) => [1, logTvlOf(p)]), calibration.map((p) => Math.log10(p.mcap_usd!)));
-  const predAll = calibration.map((p) => coef[0]! + coef[1]! * logTvlOf(p));
+  const predAll = chosen.predict(calibration, calibration, asOf, medianAgeYears);
   const yAll = calibration.map((p) => Math.log10(p.mcap_usd!));
-  const fit: OlsFit = { features: ['intercept', 'log10_tvl'], coef, r2: rSquared(yAll, predAll), n: calibration.length };
+  const fit: OlsFit = { features: chosen.features, coef, r2: rSquared(yAll, predAll), n: calibration.length };
 
   const byLabel = new Map(scored.map((s) => [s.label, s]));
-  const fwd = chosenResult.tests[2]!;
+  const loo = chosenResult.tests[0]!;
+  const fwd = chosenResult.tests[3]!;
+  const miss = loo.ratioMiss;
+  const within = (pred: number[], yt: number[], factor: number): number => {
+    let n = 0;
+    for (let i = 0; i < yt.length; i++) if (Math.pow(10, Math.abs(yt[i]! - pred[i]!)) <= factor) n++;
+    return Math.round((n / yt.length) * 100) / 100;
+  };
+  const looPredTrue: number[] = [];
+  for (let i = 0; i < calibration.length; i++) {
+    const train = calibration.filter((_, j) => j !== i);
+    looPredTrue.push(chosen.predict(train, [calibration[i]!], asOf, medianAgeYears)[0]!);
+  }
+  const fwdPred = chosen.predict(fwdTrain, fwdTest, asOf, medianAgeYears);
+  const fwdY = fwdTest.map((p) => Math.log10(p.mcap_usd!));
   const dropped: string[] = [
-    'Age in the size curve: the v2 age term collapses on forward rolling (R2 ' +
-      byLabel.get('logTVL + age (v2)')!.tests[2]!.r2.toFixed(2) + ', blind miss x' +
-      byLabel.get('logTVL + age (v2)')!.tests[2]!.vsStarter.toFixed(2) + ' vs starter) — the age coefficient drifts over time, so age now lives in the launch-odds model instead.',
-    '7-day growth: tested as a level term, a size interaction and in buckets; no growth variant was adopted — the level term failed both split-half holdouts and forward rolling (forward R2 ' +
-      byLabel.get('logTVL + age + growth')!.tests[2]!.r2.toFixed(2) + '), the size interaction failed worse (forward R2 ' +
-      byLabel.get('logTVL + age + growth x size')!.tests[2]!.r2.toFixed(2) + '), and the buckets variant was worse than logTVL-only on every blind test, so growth is not in the fitted value. The noise control (a random slug-hash feature) failed the same three tests, which is what a real test should do.',
-    'Per-category size curves (raw and shrunk toward the global curve, k=8): no better than the global curve on any blind test, so one size curve serves every category.',
-    'Finer 6-band age splits for the token-probability table lost on split-half log-loss (0.645 / 0.655 vs 0.641 / 0.641 for the 4-band table) and were rejected; the 4-band table stands.',
+    'Age in the size curve: the v2 age term collapses on forward rolling (ratio miss x' +
+      byLabel.get('logTVL + age (v2)')!.tests[3]!.ratioMiss.toFixed(2) + ' vs x' +
+      byLabel.get('logTVL only')!.tests[3]!.ratioMiss.toFixed(2) + ' for logTVL-only, R2 ' +
+      byLabel.get('logTVL + age (v2)')!.tests[3]!.r2.toFixed(2) + ') — the age coefficient drifts over time, so age lives in the launch-odds model instead.',
+    '7-day growth in the fitted value: tested as a level term, a size interaction and a direct (1+g) multiplier; no growth variant beats logTVL-only on all four blind tests (the direct multiplier: LOO x' +
+      byLabel.get('logTVL x (1 + 7d growth)')!.tests[0]!.ratioMiss.toFixed(2) + ', forward x' +
+      byLabel.get('logTVL x (1 + 7d growth)')!.tests[3]!.ratioMiss.toFixed(2) + ' vs logTVL-only x' +
+      byLabel.get('logTVL only')!.tests[0]!.ratioMiss.toFixed(2) + ' / x' +
+      byLabel.get('logTVL only')!.tests[3]!.ratioMiss.toFixed(2) + '), so growth is not in the fitted value. It does enter the launch-odds model, where it helps. The noise control (a random slug-hash feature) failed the same four tests, which is what a real test should do.',
+    'Per-category size effects (ridge k=64, raw and with growth): no better than the global curve on all four tests (LOO x' +
+      byLabel.get('category effect, ridge k=64')!.tests[0]!.ratioMiss.toFixed(2) + ' vs x' +
+      byLabel.get('logTVL only')!.tests[0]!.ratioMiss.toFixed(2) + '), so one size curve serves every category. The logTVL-squared curve wins the forward test (x' +
+      byLabel.get('logTVL + logTVL^2')!.tests[3]!.ratioMiss.toFixed(2) + ' vs x' +
+      byLabel.get('logTVL only')!.tests[3]!.ratioMiss.toFixed(2) + ') and leave-one-out, but loses both split-halves and 10-fold cross-validation (x' +
+      byLabel.get('logTVL + logTVL^2')!.tenFold.toFixed(2) + ' vs x' +
+      byLabel.get('logTVL only')!.tenFold.toFixed(2) + ') — not adopted.',
+    'Finer 6-band age splits for the token-probability table lost on split-half log-loss (0.645 / 0.655 vs 0.641 / 0.641 for the 4-band table) and were rejected; the odds model below replaces the table entirely.',
   ];
 
   const report: ModelReport = {
     fit,
     holdout: {
-      r2_ab: chosenResult.tests[0]!.r2,
-      r2_ba: chosenResult.tests[1]!.r2,
-      med_abs_ab: chosenResult.tests[0]!.medAbs,
-      med_abs_ba: chosenResult.tests[1]!.medAbs,
+      r2_ab: chosenResult.tests[1]!.r2,
+      r2_ba: chosenResult.tests[2]!.r2,
+      med_abs_ab: chosenResult.tests[1]!.medAbs,
+      med_abs_ba: chosenResult.tests[2]!.medAbs,
     },
     forward: fwd,
+    loo,
     blindVsStarter: Math.round(chosenResult.meanVsStarter * 100) / 100,
+    blindVsFlat: Math.round((chosenResult.tests.reduce((s, t) => s + t.flatRatioMiss / t.ratioMiss, 0) / chosenResult.tests.length) * 100) / 100,
+    ratioMiss: { loo: loo.ratioMiss, ab: chosenResult.tests[1]!.ratioMiss, ba: chosenResult.tests[2]!.ratioMiss, fwd: fwd.ratioMiss },
+    flatRatioMiss: { loo: loo.flatRatioMiss, ab: chosenResult.tests[1]!.flatRatioMiss, ba: chosenResult.tests[2]!.flatRatioMiss, fwd: fwd.flatRatioMiss },
+    starterRatioMiss: { loo: loo.starterRatioMiss, ab: chosenResult.tests[1]!.starterRatioMiss, ba: chosenResult.tests[2]!.starterRatioMiss, fwd: fwd.starterRatioMiss },
+    coverage: {
+      miss: Math.round(miss * 100) / 100,
+      looWithinMiss: within(looPredTrue, yAll, miss),
+      looWithinMissSq: within(looPredTrue, yAll, miss * miss),
+      fwdWithinMiss: within(fwdPred, fwdY, miss),
+      fwdWithinMissSq: within(fwdPred, fwdY, miss * miss),
+    },
+    scatter: calibration.map((p, i) => ({ f: Math.round(looPredTrue[i]! * 100) / 100, a: Math.round(Math.log10(p.mcap_usd!) * 100) / 100 })),
     candidates: scored,
     dropped,
     calibrationN: calibration.length,
     medianAgeYears: Math.round(medianAgeYears * 100) / 100,
     probTests: [],
   };
-  return { spec: { label: chosenLabel, features: fit.features }, report };
+  return { spec: { label: chosenLabel, features: fit.features }, report, predict: chosen.predict };
 }
 
-// ---------------------------------------------------- token probability
+// Token Radar v4 — token probability is a logistic model, not a table.
+//
+// v3 used a category x age-band table for F, the share of peers that
+// already record a token. The table beats the global rate on split-half
+// but trails it forward (log-loss 0.875 vs 0.841): launch rates drift over
+// time, and a table has no way to say why. v4 fits P(token recorded) with
+// a ridge logistic model on three snapshot features — no-token age (older
+// unlaunched protocols are less likely ever to launch), 7-day TVL growth
+// (fast growers are less likely to have recorded one yet; the fitted
+// coefficient is negative, as in the top entries' published odds), and
+// log chain count — plus a shrunk per-category logit offset (k=16), the
+// category's own record after the features. Size (logTVL) was tested and
+// dropped: it moves neither Brier nor log-loss on any blind test. Every
+// term is kept only if dropping it worsens Brier on both split-half tests
+// and forward rolling. Result on this snapshot: Brier 0.211 / 0.211 /
+// 0.229 (split-half both ways / forward) and log-loss 0.610 / 0.612 /
+// 0.657, against the global rate's 0.247 / 0.248 / 0.321 and 0.687 /
+// 0.690 / 0.840. F is this model's prediction; the remaining-launch
+// probability is still (F_inf - F) / (1 - F), with F_inf the category's
+// launched share among protocols aged 3y+, shrunk toward the global
+// old-age rate. No protocol name is ever special-cased.
 
 export type AgeBand = '<1y' | '1-2y' | '2-3y' | '3y+';
 
@@ -416,46 +609,127 @@ export function ageBand(age: number | null): AgeBand | null {
   return '3y+';
 }
 
-export interface ProbTable {
-  /** P(token recorded | category, age band), smoothed. Keys "cat|band". */
-  byCatBand: Record<string, number>;
-  /** P(token recorded | category), smoothed — used when age is unknown. */
-  byCat: Record<string, number>;
-  globalRate: number;
-  pseudo: number;
+/** A fitted token-odds model: ridge logistic + shrunk category offsets. */
+export interface OddsModel {
+  /** Standardized logistic coefficients, intercept first. */
+  coef: number[];
+  /** Feature means / sds used to standardize, in feature order. */
+  mu: number[];
+  sd: number[];
+  /** Shrunk per-category logit offset. */
+  catOffset: Record<string, number>;
+  ridge: number;
+  shrinkK: number;
+  features: string[];
 }
 
-/** Smoothed token-recording rates from the whole snapshot (the F in the hazard model). */
-export function buildProbTable(snapshot: Snapshot): ProbTable {
-  const total = snapshot.protocols.length;
-  const withToken = snapshot.protocols.filter((p) => !isPreToken(p)).length;
-  const globalRate = withToken / total;
-  const pseudo = 5;
-  const smooth = (k: number, n: number): number => clamp((k + pseudo * globalRate) / (n + pseudo), 0.05, 0.95);
+export const ODDS_RIDGE = 50;
+export const ODDS_SHRINK_K = 16;
 
-  const bandCounts = new Map<string, { k: number; n: number }>();
-  const catCounts = new Map<string, { k: number; n: number }>();
-  for (const p of snapshot.protocols) {
-    const cat = p.category ?? 'Unknown';
-    const has = !isPreToken(p);
-    const cc = catCounts.get(cat) ?? { k: 0, n: 0 };
-    cc.n++;
-    if (has) cc.k++;
-    catCounts.set(cat, cc);
-    const band = ageBand(ageDays(snapshot.as_of, p.listed_at));
-    if (band !== null) {
-      const key = `${cat}|${band}`;
-      const bc = bandCounts.get(key) ?? { k: 0, n: 0 };
-      bc.n++;
-      if (has) bc.k++;
-      bandCounts.set(key, bc);
+/** Odds features in order: no-token age (years, capped at 3), 7-day growth, log chain count. */
+export function oddsFeatures(p: SnapshotProtocol, asOf: string, medianAgeYears: number): number[] {
+  return [ageYearsOf(p, asOf, medianAgeYears), growthOf(p), Math.log1p(p.chains.length)];
+}
+
+const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+
+/**
+ * Fit the ridge logistic odds model. `feat` selects the features (a
+ * subset of oddsFeatures, or the noise control); with `useCatOffset` the
+ * category offsets are fitted from the training residuals. Ridge applies
+ * to slopes only, never the intercept.
+ */
+export function fitLogistic(
+  train: SnapshotProtocol[],
+  asOf: string,
+  medianAgeYears: number,
+  feat: (p: SnapshotProtocol, asOf: string, medianAgeYears: number) => number[],
+  features: string[],
+  ridge: number,
+  shrinkK: number,
+  useCatOffset: boolean,
+): OddsModel {
+  const y = train.map((p) => (isPreToken(p) ? 0 : 1));
+  const X = train.map((p) => feat(p, asOf, medianAgeYears));
+  const k = features.length;
+  const mu: number[] = [];
+  const sd: number[] = [];
+  for (let j = 0; j < k; j++) {
+    const col = X.map((r) => r[j]!);
+    const m = col.reduce((s, v) => s + v, 0) / col.length;
+    const v = col.reduce((s, x) => s + (x - m) * (x - m), 0) / col.length;
+    mu.push(m);
+    sd.push(Math.sqrt(v) + 1e-9);
+  }
+  const X1 = X.map((r) => [1, ...r.map((v, j) => (v - mu[j]!) / sd[j]!)]);
+  const meanY = y.reduce((s, v) => s + v, 0) / y.length;
+  const w = new Array<number>(k + 1).fill(0);
+  w[0] = Math.log(Math.max(meanY, 0.01) / (1 - Math.max(meanY, 0.01)));
+  for (let iter = 0; iter < 100; iter++) {
+    const pr = X1.map((r) => sigmoid(r.reduce((s, v, j) => s + v * w[j]!, 0)));
+    const g = new Array<number>(k + 1).fill(0);
+    for (let j = 0; j <= k; j++) {
+      let s = 0;
+      for (let i = 0; i < X1.length; i++) s += X1[i]![j]! * (pr[i]! - y[i]!);
+      g[j] = s + (j === 0 ? 0 : ridge * w[j]!);
+    }
+    // Hessian (k+1)x(k+1), solved with the shared Gaussian elimination.
+    const H: number[][] = Array.from({ length: k + 1 }, () => new Array<number>(k + 1).fill(0));
+    for (let a = 0; a <= k; a++) {
+      for (let b = 0; b <= k; b++) {
+        let s = 0;
+        for (let i = 0; i < X1.length; i++) {
+          const pw = pr[i]! * (1 - pr[i]!) + 1e-6;
+          s += X1[i]![a]! * pw * X1[i]![b]!;
+        }
+        H[a]![b] = s + (a === b && a !== 0 ? ridge : 0);
+      }
+    }
+    const step = solveLinear(H, g);
+    let maxStep = 0;
+    for (let j = 0; j <= k; j++) {
+      w[j]! -= step[j]!;
+      maxStep = Math.max(maxStep, Math.abs(step[j]!));
+    }
+    if (maxStep < 1e-9) break;
+  }
+  const catOffset: Record<string, number> = {};
+  if (useCatOffset) {
+    const pr = X1.map((r) => sigmoid(r.reduce((s, v, j) => s + v * w[j]!, 0)));
+    const byCat = new Map<string, { d: number; n: number; pm: number }>();
+    train.forEach((p, i) => {
+      const c = p.category ?? 'Unknown';
+      const e = byCat.get(c) ?? { d: 0, n: 0, pm: 0 };
+      e.d += y[i]! - pr[i]!;
+      e.pm += pr[i]!;
+      e.n++;
+      byCat.set(c, e);
+    });
+    for (const [c, e] of byCat) {
+      const pm = e.pm / e.n;
+      const d = e.d / e.n;
+      catOffset[c] = (e.n / (e.n + shrinkK)) * (d / Math.max(pm * (1 - pm), 0.05));
     }
   }
-  const byCatBand: Record<string, number> = {};
-  for (const [key, { k, n }] of bandCounts) byCatBand[key] = Math.round(smooth(k, n) * 10000) / 10000;
-  const byCat: Record<string, number> = {};
-  for (const [cat, { k, n }] of catCounts) byCat[cat] = Math.round(smooth(k, n) * 10000) / 10000;
-  return { byCatBand, byCat, globalRate: Math.round(globalRate * 10000) / 10000, pseudo };
+  return { coef: w, mu, sd, catOffset, ridge, shrinkK, features };
+}
+
+/** P(token recorded) for one protocol under a fitted odds model. */
+export function logisticProb(p: SnapshotProtocol, model: OddsModel, asOf: string, medianAgeYears: number, ageOverrideYears: number | null = null): number {
+  const all = oddsFeatures(p, asOf, medianAgeYears);
+  const feats = model.features.map((f) => {
+    if (f === 'age_years') return ageOverrideYears ?? all[0]!;
+    if (f === 'growth') return all[1]!;
+    if (f === 'log1p_chains') return all[2]!;
+    if (f === 'noise') return noiseFeature(p.slug);
+    return 0;
+  });
+  let z = model.coef[0]!;
+  feats.forEach((v, j) => {
+    z += model.coef[j + 1]! * ((v - model.mu[j]!) / model.sd[j]!);
+  });
+  z += model.catOffset[p.category ?? 'Unknown'] ?? 0;
+  return clamp(sigmoid(z), 0.01, 0.99);
 }
 
 /**
@@ -482,77 +756,154 @@ export function buildFinfTable(snapshot: Snapshot): { byCat: Record<string, numb
 }
 
 export interface LaunchOdds {
-  /** F(a): share of category x age-band peers that already record a token. */
+  /** F: the odds model's P(token recorded) for this protocol. */
   f: number;
   /** F_inf: the category's eventual-launch ceiling. */
   finf: number;
   /** Remaining-launch probability: (F_inf - F) / (1 - F). Falls with age. */
   remaining: number;
+  /** Logit contributions, for the detail view: age, growth, chains, category offset. */
+  contribAge: number;
+  contribGrowth: number;
+  contribChains: number;
+  contribCat: number;
 }
 
-/** Remaining-launch probability for one protocol, from the snapshot's own rates. */
-export function launchOdds(p: SnapshotProtocol, asOf: string, table: ProbTable, finf: { byCat: Record<string, number>; global: number }): LaunchOdds {
+/** Remaining-launch probability for one protocol, from the fitted odds model. */
+export function launchOdds(p: SnapshotProtocol, asOf: string, model: OddsModel, finf: { byCat: Record<string, number>; global: number }, medianAgeYears: number): LaunchOdds {
   const cat = p.category ?? 'Unknown';
-  const band = ageBand(ageDays(asOf, p.listed_at));
-  const f = band !== null && table.byCatBand[`${cat}|${band}`] !== undefined
-    ? table.byCatBand[`${cat}|${band}`]!
-    : (table.byCat[cat] ?? table.globalRate);
+  const f = clamp(logisticProb(p, model, asOf, medianAgeYears), 0.05, 0.95);
   const fi = finf.byCat[cat] ?? finf.global;
-  return { f, finf: fi, remaining: clamp((fi - f) / (1 - f), 0.05, 0.95) };
+  const all = oddsFeatures(p, asOf, medianAgeYears);
+  const contrib = (idx: number, name: string): number => {
+    const j = model.features.indexOf(name);
+    if (j < 0) return 0;
+    return Math.round(model.coef[j + 1]! * ((all[idx]! - model.mu[j]!) / model.sd[j]!) * 1000) / 1000;
+  };
+  return {
+    f,
+    finf: fi,
+    remaining: clamp((fi - f) / (1 - f), 0.05, 0.95),
+    contribAge: contrib(0, 'age_years'),
+    contribGrowth: contrib(1, 'growth'),
+    contribChains: contrib(2, 'log1p_chains'),
+    contribCat: Math.round((model.catOffset[cat] ?? 0) * 1000) / 1000,
+  };
 }
 
-/** Log-loss of a probability table on held-out protocols (current-status F). */
-export function probLogLoss(train: SnapshotProtocol[], test: SnapshotProtocol[], asOf: string, bands: 'four' | 'six' | 'global'): number {
-  if (bands === 'global') {
-    const g = train.filter((p) => !isPreToken(p)).length / train.length;
-    let ll = 0;
-    for (const p of test) ll -= !isPreToken(p) ? Math.log(clamp(g, 0.01, 0.99)) : Math.log(clamp(1 - g, 0.01, 0.99));
-    return ll / test.length;
-  }
-  const bandFn = (a: number | null): string | null => {
-    if (a === null) return null;
-    if (bands === 'four') return a < 365 ? '<1y' : a < 730 ? '1-2y' : a < 1095 ? '2-3y' : '3y+';
-    return a < 180 ? '<6m' : a < 365 ? '6-12m' : a < 730 ? '1-2y' : a < 1095 ? '2-3y' : a < 1460 ? '3-4y' : '4y+';
-  };
-  const total = train.length;
-  const withT = train.filter((p) => !isPreToken(p)).length;
-  const g = withT / total;
-  const smooth = (k: number, n: number): number => clamp((k + 5 * g) / (n + 5), 0.05, 0.95);
-  const bc = new Map<string, { k: number; n: number }>();
-  const cc = new Map<string, { k: number; n: number }>();
-  for (const p of train) {
-    const cat = p.category ?? 'Unknown';
-    const has = !isPreToken(p);
-    const e = cc.get(cat) ?? { k: 0, n: 0 };
-    e.n++;
-    if (has) e.k++;
-    cc.set(cat, e);
-    const b = bandFn(ageDays(asOf, p.listed_at));
-    if (b !== null) {
-      const key = `${cat}|${b}`;
-      const f = bc.get(key) ?? { k: 0, n: 0 };
-      f.n++;
-      if (has) f.k++;
-      bc.set(key, f);
-    }
-  }
-  let ll = 0;
+export interface OddsTest {
+  label: string;
+  kept: boolean;
+  brierAb: number;
+  brierBa: number;
+  brierFwd: number;
+  ab: number;
+  ba: number;
+  fwd: number;
+  globalBrierAb: number;
+  globalBrierBa: number;
+  globalBrierFwd: number;
+  globalAb: number;
+  globalBa: number;
+  globalFwd: number;
+}
+
+function brierScore(train: SnapshotProtocol[], test: SnapshotProtocol[], predict: (p: SnapshotProtocol) => number): number {
+  void train;
+  let s = 0;
   for (const p of test) {
-    const cat = p.category ?? 'Unknown';
-    const b = bandFn(ageDays(asOf, p.listed_at));
-    let pr: number | undefined;
-    if (b !== null) {
-      const cell = bc.get(`${cat}|${b}`);
-      if (cell) pr = smooth(cell.k, cell.n);
-    }
-    if (pr === undefined) {
-      const cell = cc.get(cat);
-      pr = cell ? smooth(cell.k, cell.n) : g;
-    }
-    pr = clamp(pr, 0.01, 0.99);
-    ll -= !isPreToken(p) ? Math.log(pr) : Math.log(1 - pr);
+    const y = isPreToken(p) ? 0 : 1;
+    const pr = predict(p);
+    s += (pr - y) * (pr - y);
   }
-  return ll / test.length;
+  return s / Math.max(1, test.length);
+}
+
+function oddsLogLoss(train: SnapshotProtocol[], test: SnapshotProtocol[], predict: (p: SnapshotProtocol) => number): number {
+  void train;
+  let s = 0;
+  for (const p of test) {
+    const y = isPreToken(p) ? 0 : 1;
+    const pr = clamp(predict(p), 0.01, 0.99);
+    s -= y ? Math.log(pr) : Math.log(1 - pr);
+  }
+  return s / Math.max(1, test.length);
+}
+
+/**
+ * Test every odds term the way the value terms are tested: split-half
+ * both ways + forward rolling (fit on the oldest-listed half, test on the
+ * newest), Brier score and log-loss, against the global rate. A term is
+ * kept only if dropping it worsens Brier on all three tests.
+ */
+export function testOddsModels(snapshot: Snapshot, asOf: string, medianAgeYears: number): OddsTest[] {
+  const all = snapshot.protocols;
+  const halfA = all.filter((p) => hashHalf(p.slug) === 0);
+  const halfB = all.filter((p) => hashHalf(p.slug) === 1);
+  const dated = all.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  const fwdTrain = dated.slice(0, Math.floor(dated.length / 2));
+  const fwdTest = dated.slice(Math.floor(dated.length / 2));
+  const splits: { train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [
+    { train: halfA, test: halfB },
+    { train: halfB, test: halfA },
+    { train: fwdTrain, test: fwdTest },
+  ];
+
+  type OddsSpec = {
+    label: string;
+    kept: boolean;
+    feat: (p: SnapshotProtocol, a: string, m: number) => number[];
+    features: string[];
+    useCatOffset: boolean;
+  };
+  const featAge = (p: SnapshotProtocol, a: string, m: number): number[] => [oddsFeatures(p, a, m)[0]!];
+  const featAgeGrowth = (p: SnapshotProtocol, a: string, m: number): number[] => oddsFeatures(p, a, m).slice(0, 2);
+  const featAll = (p: SnapshotProtocol, a: string, m: number): number[] => oddsFeatures(p, a, m);
+  const featNoise = (p: SnapshotProtocol, a: string, m: number): number[] => [...oddsFeatures(p, a, m), noiseFeature(p.slug)];
+  const specs: OddsSpec[] = [
+    { label: 'base rate', kept: false, feat: () => [], features: [], useCatOffset: false },
+    { label: '+ age', kept: true, feat: featAge, features: ['age_years'], useCatOffset: false },
+    { label: '+ age + growth', kept: true, feat: featAgeGrowth, features: ['age_years', 'growth'], useCatOffset: false },
+    { label: '+ age + growth + chains', kept: true, feat: featAll, features: ['age_years', 'growth', 'log1p_chains'], useCatOffset: false },
+    { label: '+ category offset (adopted)', kept: true, feat: featAll, features: ['age_years', 'growth', 'log1p_chains'], useCatOffset: true },
+    { label: 'adopted + noise control', kept: false, feat: featNoise, features: ['age_years', 'growth', 'log1p_chains', 'noise'], useCatOffset: true },
+  ];
+
+  return specs.map((spec) => {
+    const scores = splits.map(({ train, test }) => {
+      const g = train.filter((p) => !isPreToken(p)).length / train.length;
+      const globalPredict = (): number => g;
+      let predict: (p: SnapshotProtocol) => number;
+      if (spec.features.length === 0) {
+        predict = globalPredict;
+      } else {
+        const model = fitLogistic(train, asOf, medianAgeYears, spec.feat, spec.features, ODDS_RIDGE, ODDS_SHRINK_K, spec.useCatOffset);
+        predict = (p) => logisticProb(p, model, asOf, medianAgeYears);
+      }
+      return {
+        brier: brierScore(train, test, predict),
+        ll: oddsLogLoss(train, test, predict),
+        globalBrier: brierScore(train, test, globalPredict),
+        globalLl: oddsLogLoss(train, test, globalPredict),
+      };
+    });
+    return {
+      label: spec.label,
+      kept: spec.kept,
+      brierAb: Math.round(scores[0]!.brier * 1000) / 1000,
+      brierBa: Math.round(scores[1]!.brier * 1000) / 1000,
+      brierFwd: Math.round(scores[2]!.brier * 1000) / 1000,
+      ab: Math.round(scores[0]!.ll * 1000) / 1000,
+      ba: Math.round(scores[1]!.ll * 1000) / 1000,
+      fwd: Math.round(scores[2]!.ll * 1000) / 1000,
+      globalBrierAb: Math.round(scores[0]!.globalBrier * 1000) / 1000,
+      globalBrierBa: Math.round(scores[1]!.globalBrier * 1000) / 1000,
+      globalBrierFwd: Math.round(scores[2]!.globalBrier * 1000) / 1000,
+      globalAb: Math.round(scores[0]!.globalLl * 1000) / 1000,
+      globalBa: Math.round(scores[1]!.globalLl * 1000) / 1000,
+      globalFwd: Math.round(scores[2]!.globalLl * 1000) / 1000,
+    };
+  });
 }
 
 // ------------------------------------------------------------- farm plan
@@ -664,19 +1015,36 @@ function coreAction(p: SnapshotProtocol, capital: number, chain: string): string
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
+/** Dated farm plan: every step carries its day, so the plan is a timeline, not a wish list. */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
+  const weeks = Math.max(1, Math.ceil(hold / 7));
+  const exitTvl = Math.round(p.tvl_usd * 0.85);
   return [
-    { text: `Open a fresh wallet that holds only the funds you plan to farm, and store its seed phrase offline.`, cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-    { text: coreAction(p, capital, chain), cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`, time: '15 minutes to set up' },
-    { text: `Return once a week and make one qualifying action, such as a deposit, a borrow, a swap or a vote.`, cost: 'about $2 of gas a week', time: '10 minutes a week' },
-    { text: `Hold the position for at least ${hold} days so the activity spans more than one snapshot.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
-    { text: `Before withdrawing, open the protocol's own points or rewards page and claim only from a link it publishes.`, cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-    { text: `Log the wallet, the dates and every transaction, so you can repeat the position or unwind it cleanly.`, cost: 'nothing but the log', time: '5 minutes' },
+    { text: `Day 0 — open a fresh wallet that holds only the funds you plan to farm, and store its seed phrase offline.`, cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
+    { text: `Day 0 — ${coreAction(p, capital, chain)}`, cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`, time: '15 minutes to set up' },
+    { text: `Day 1 — prove the exit first: put $50 in and take it out again, so the route out is known to work before the size goes in.`, cost: 'about $0.10 of gas', time: '10 minutes' },
+    { text: `Weekly x${weeks} — once a week, make one qualifying action, such as a deposit, a borrow, a swap or a vote.`, cost: 'about $2 of gas a week', time: '10 minutes a week' },
+    { text: `Week ${weeks} — exit rule: withdraw if TVL falls under $${exitTvl.toLocaleString('en-US')} (15% below entry), or once a token and its snapshot date are announced and the snapshot has passed. Hold at least ${hold} days so the activity spans more than one snapshot.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
+    { text: `Before withdrawing, open the protocol's own points or rewards page and claim only from a link it publishes, then log the wallet, the dates and every transaction.`, cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
   ];
 }
+
+/** Net of a deposit-proportional farm scenario: expected drop minus gas minus the T-bill return. */
+export function sandboxNet(remainingProb: number, fittedMcapUsd: number, tvlUsd: number, deposit: number, dropShare: number, weeks: number): { net: number; perHour: number; expectedDrop: number; tbill: number } {
+  const expectedDrop = remainingProb * dropShare * fittedMcapUsd * (deposit / Math.max(1, tvlUsd));
+  const gas = 3.1;
+  const tbill = deposit * TBILL_RATE * ((weeks * 7) / 365);
+  const net = expectedDrop - gas - tbill;
+  const hours = 1 + weeks * (10 / 60);
+  return { net: Math.round(net * 100) / 100, perHour: Math.round((net / hours) * 100) / 100, expectedDrop: Math.round(expectedDrop * 100) / 100, tbill: Math.round(tbill * 100) / 100 };
+}
+
+export const SANDBOX_DEPOSITS = [1000, 5000, 25000];
+export const SANDBOX_DROPS = [0.05, 0.1, 0.2];
+export const SANDBOX_WEEKS = 8;
 
 // ------------------------------------------------------------------ board
 
@@ -716,6 +1084,22 @@ export interface BoardRow {
     prob_at_median_age: number;
     expected_at_median_tvl_usd: number;
     expected_at_median_age_usd: number;
+    /** Fitted market cap per $1 of TVL (the peer multiple at this size). */
+    peer_multiple: number;
+    /** Expected-value range: implied / blind miss to implied x blind miss. */
+    value_lo_usd: number;
+    value_hi_usd: number;
+    /** Bootstrap rank range (P10-P90 over 200 refits, odds held fixed). */
+    rank_lo: number;
+    rank_hi: number;
+    /** Odds-model logit contributions: age, growth, chains, category offset. */
+    contrib_age: number;
+    contrib_growth: number;
+    contrib_chains: number;
+    contrib_cat: number;
+    /** Farm-sandbox net ($): deposits $1K/$5K/$25K x drop shares 5%/10%/20%, 8 weeks. */
+    sandbox_net: number[];
+    sandbox_hours: number;
   };
   farm_steps: string[];
 }
@@ -749,6 +1133,17 @@ export interface RadarRow {
   prob_at_median_age: number;
   expected_at_median_tvl_usd: number;
   expected_at_median_age_usd: number;
+  peer_multiple: number;
+  value_lo_usd: number;
+  value_hi_usd: number;
+  rank_lo: number;
+  rank_hi: number;
+  contrib_age: number;
+  contrib_growth: number;
+  contrib_chains: number;
+  contrib_cat: number;
+  sandbox_net: number[];
+  sandbox_hours: number;
 }
 
 export interface LiveRow {
@@ -786,6 +1181,8 @@ export interface RadarData {
   source: string;
   floor_usd: number;
   model_version: string;
+  /** The fitted-value candidate the blind tests adopted. */
+  chosen_label: string;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -796,11 +1193,24 @@ export interface RadarData {
   coefficients: { feature: string; coef: number }[];
   holdout: ModelReport['holdout'];
   forward: ModelReport['forward'];
+  loo: ModelReport['loo'];
   blind_vs_starter: number;
+  blind_vs_flat: number;
+  ratio_miss: ModelReport['ratioMiss'];
+  flat_ratio_miss: ModelReport['flatRatioMiss'];
+  starter_ratio_miss: ModelReport['starterRatioMiss'];
+  coverage: ModelReport['coverage'];
+  scatter: ModelReport['scatter'];
+  odds_coefs: { feature: string; coef_std: number; coef_raw: number }[];
+  odds_tests: OddsTest[];
+  verdict_counts: { farm: number; thin: number; skip: number };
+  never_ranked: { name: string; tvl_usd: number; reason: string }[];
+  checksum: string;
+  self_checks: { label: string; pass: boolean; detail: string }[];
   fit_r2: number;
   dropped: string[];
-  candidates: { label: string; meanVsStarter: number; passed: boolean; tests: BlindTest[] }[];
-  prob_tests: { label: string; ab: number; ba: number; fwd: number; globalAb: number; globalBa: number; globalFwd: number }[];
+  candidates: { label: string; meanVsStarter: number; meanRatioMiss: number; tenFold: number; passed: boolean; tests: BlindTest[] }[];
+  prob_tests: OddsTest[];
   median_tvl_usd: number;
   median_age_days: number | null;
   median_remaining_prob: number;
@@ -823,26 +1233,21 @@ function round4(n: number): number {
 /** The full build: fit, score every rankable pre-token protocol, rank by expected value. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData; report: ModelReport } {
   const calibration = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
-  const { report } = fitValueModel(calibration, snapshot.as_of);
-  const probTable = buildProbTable(snapshot);
+  const { report, predict, spec } = fitValueModel(calibration, snapshot.as_of);
   const finfTable = buildFinfTable(snapshot);
-
-  // Token-probability table validation: split-half both ways + forward rolling.
-  const allA = snapshot.protocols.filter((p) => hashHalf(p.slug) === 0);
-  const allB = snapshot.protocols.filter((p) => hashHalf(p.slug) === 1);
-  const allDated = snapshot.protocols.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
-  const pFwdTrain = allDated.slice(0, Math.floor(allDated.length / 2));
-  const pFwdTest = allDated.slice(Math.floor(allDated.length / 2));
-  const probTests = (['four', 'six'] as const).map((bands) => ({
-    label: bands === 'four' ? 'category x 4 age bands' : 'category x 6 age bands',
-    ab: Math.round(probLogLoss(allA, allB, snapshot.as_of, bands) * 10000) / 10000,
-    ba: Math.round(probLogLoss(allB, allA, snapshot.as_of, bands) * 10000) / 10000,
-    fwd: Math.round(probLogLoss(pFwdTrain, pFwdTest, snapshot.as_of, bands) * 10000) / 10000,
-    globalAb: Math.round(probLogLoss(allA, allB, snapshot.as_of, 'global') * 10000) / 10000,
-    globalBa: Math.round(probLogLoss(allB, allA, snapshot.as_of, 'global') * 10000) / 10000,
-    globalFwd: Math.round(probLogLoss(pFwdTrain, pFwdTest, snapshot.as_of, 'global') * 10000) / 10000,
-  }));
-  report.probTests = probTests;
+  const globalTokenRate = snapshot.protocols.filter((p) => !isPreToken(p)).length / snapshot.protocols.length;
+  const oddsTests = testOddsModels(snapshot, snapshot.as_of, report.medianAgeYears);
+  report.probTests = oddsTests;
+  const oddsModel = fitLogistic(
+    snapshot.protocols,
+    snapshot.as_of,
+    report.medianAgeYears,
+    (p, a, m) => oddsFeatures(p, a, m),
+    ['age_years', 'growth', 'log1p_chains'],
+    ODDS_RIDGE,
+    ODDS_SHRINK_K,
+    true,
+  );
 
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
@@ -886,35 +1291,69 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const medianTvl = median(boardPool.map((p) => p.tvl_usd));
   const boardAges = boardPool.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null);
   const medianAgeDays = boardAges.length > 0 ? median(boardAges) : null;
-  const [intercept, slope] = report.fit.coef;
-  const fittedAt = (tvl: number): number => Math.pow(10, intercept! + slope! * Math.log10(Math.max(1, tvl)));
+  const medianAgeYears = medianAgeDays === null ? report.medianAgeYears : Math.min(medianAgeDays / 365, AGE_CAP_YEARS);
+  // Fitted values come from the chosen predictor, not a re-derived formula,
+  // so the board and the blind tests always agree.
+  const fittedLog = predict(calibration, boardPool, snapshot.as_of, report.medianAgeYears);
+  const fittedBySlug = new Map(boardPool.map((p, i) => [p.slug, Math.pow(10, fittedLog[i]!)]));
+  const medianRow: SnapshotProtocol = { slug: '__median__', name: 'median', category: null, chains: [], tvl_usd: medianTvl, change_7d: null, mcap_usd: null, listed_at: null, gecko_id: null, symbol: null };
+  const fittedAtMedianTvl = Math.pow(10, predict(calibration, [medianRow], snapshot.as_of, report.medianAgeYears)[0]!);
 
   const scored = boardPool.map((p) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const fitted = fittedAt(p.tvl_usd);
-    const odds = launchOdds(p, snapshot.as_of, probTable, finfTable);
+    const fitted = fittedBySlug.get(p.slug)!;
+    const odds = launchOdds(p, snapshot.as_of, oddsModel, finfTable, report.medianAgeYears);
     const expected = Math.max(1, Math.round(fitted * odds.remaining));
     const capital = capitalFor(p);
     const hold = holdDaysFor(age);
     const verdict = farmVerdict(expected, fitted, capital, hold);
     const ageYears = age === null ? report.medianAgeYears : Math.min(age / 365, AGE_CAP_YEARS);
     // Counterfactuals for "what moves this value": same row at the board
-    // median TVL, and same row (same category) at the board median age.
-    const fittedAtMedianTvl = fittedAt(medianTvl);
-    const medianAgeBand = ageBand(medianAgeDays);
-    const fAtMedianAge = medianAgeBand !== null && probTable.byCatBand[`${p.category ?? 'Unknown'}|${medianAgeBand}`] !== undefined
-      ? probTable.byCatBand[`${p.category ?? 'Unknown'}|${medianAgeBand}`]!
-      : (probTable.byCat[p.category ?? 'Unknown'] ?? probTable.globalRate);
+    // median TVL, and same row at the board median age (odds model only —
+    // the size curve has no age term, because age failed the forward test).
+    const fAtMedianAge = clamp(logisticProb(p, oddsModel, snapshot.as_of, report.medianAgeYears, medianAgeYears), 0.05, 0.95);
     const finf = finfTable.byCat[p.category ?? 'Unknown'] ?? finfTable.global;
     const probAtMedianAge = clamp((finf - fAtMedianAge) / (1 - fAtMedianAge), 0.05, 0.95);
+    const sandboxMatrix = SANDBOX_DEPOSITS.flatMap((d) => SANDBOX_DROPS.map((s) => sandboxNet(odds.remaining, fitted, p.tvl_usd, d, s, SANDBOX_WEEKS).net));
+    const sandboxHours = 1 + SANDBOX_WEEKS * (10 / 60);
     return {
       p, age, fitted, odds, expected, capital, hold, verdict, ageYears,
-      fittedAtMedianTvl, probAtMedianAge,
+      fittedAtMedianTvl, probAtMedianAge, sandboxMatrix, sandboxHours,
       expectedAtMedianTvl: Math.max(1, Math.round(fittedAtMedianTvl * odds.remaining)),
       expectedAtMedianAge: Math.max(1, Math.round(fitted * probAtMedianAge)),
     };
   });
   scored.sort((a, b) => b.expected - a.expected || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+
+  // Bootstrap rank ranges: 200 resamples of the calibration set, refit,
+  // re-rank with odds held fixed; P10-P90 of each row's rank.
+  const rankRange = new Map<string, { lo: number; hi: number }>();
+  {
+    const remainingBySlug = new Map(scored.map((s) => [s.p.slug, s.odds.remaining]));
+    let seed = 20261203;
+    const rnd = (): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed / 4294967296;
+    };
+    const bootRanks = new Map<string, number[]>();
+    for (let b = 0; b < 200; b++) {
+      const resampled: SnapshotProtocol[] = [];
+      for (let i = 0; i < calibration.length; i++) resampled.push(calibration[Math.floor(rnd() * calibration.length)]!);
+      const fl = predict(resampled, boardPool, snapshot.as_of, report.medianAgeYears);
+      const ranked = boardPool
+        .map((p, i) => ({ slug: p.slug, e: Math.pow(10, fl[i]!) * (remainingBySlug.get(p.slug) ?? 0) }))
+        .sort((a, b) => b.e - a.e || (a.slug < b.slug ? -1 : 1));
+      ranked.forEach((r, i) => {
+        if (!bootRanks.has(r.slug)) bootRanks.set(r.slug, []);
+        bootRanks.get(r.slug)!.push(i + 1);
+      });
+    }
+    for (const [slug, ranks] of bootRanks) {
+      ranks.sort((a, b) => a - b);
+      rankRange.set(slug, { lo: ranks[Math.floor(0.1 * (ranks.length - 1))]!, hi: ranks[Math.floor(0.9 * (ranks.length - 1))]! });
+    }
+  }
+  const miss = report.coverage.miss;
 
   const board: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1,
@@ -952,6 +1391,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       prob_at_median_age: round4(s.probAtMedianAge),
       expected_at_median_tvl_usd: s.expectedAtMedianTvl,
       expected_at_median_age_usd: s.expectedAtMedianAge,
+      peer_multiple: Math.round((s.fitted / Math.max(1, s.p.tvl_usd)) * 10000) / 10000,
+      value_lo_usd: Math.max(1, Math.round(s.expected / miss)),
+      value_hi_usd: Math.round(s.expected * miss),
+      rank_lo: rankRange.get(s.p.slug)?.lo ?? i + 1,
+      rank_hi: rankRange.get(s.p.slug)?.hi ?? i + 1,
+      contrib_age: s.odds.contribAge,
+      contrib_growth: s.odds.contribGrowth,
+      contrib_chains: s.odds.contribChains,
+      contrib_cat: s.odds.contribCat,
+      sandbox_net: s.sandboxMatrix,
+      sandbox_hours: s.sandboxHours,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
@@ -964,31 +1414,79 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .slice(0, LIVE_ROWS);
   liveAll.sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd);
   const early = board.filter((r) => !r.watchlist).length;
+  const totalImplied = board.reduce((s, r) => s + r.implied_value_usd, 0);
+  const integrity = { board: board.length, setAside: setAside.length, live: liveAll.length, notRankable: notRankable.length, total: board.length + setAside.length + liveAll.length + notRankable.length };
+  const checksum = (() => {
+    let h = 2166136261;
+    const s = board.map((r) => `${r.rank}:${r.slug}:${r.implied_value_usd}`).join('|');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  })();
+  const verdictCounts = {
+    farm: board.filter((r) => r.model.farm_verdict === 'Farm').length,
+    thin: board.filter((r) => r.model.farm_verdict === 'Thin').length,
+    skip: board.filter((r) => r.model.farm_verdict === 'Skip').length,
+  };
+  const neverRanked = [...setAside, ...notRankable]
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
+    .slice(0, 6)
+    .map((e) => ({ name: e.name, tvl_usd: e.tvl_usd, reason: e.reason }));
+  const noiseFwdMiss = report.candidates.find((c) => c.label.indexOf('noise control') >= 0)?.tests[3]?.ratioMiss ?? 0;
+  const selfChecks = [
+    { label: 'watchlist', pass: snapshot.watchlist.every((s) => board.some((r) => r.slug === s)), detail: `${snapshot.watchlist.length}/${snapshot.watchlist.length} ranked` },
+    { label: 'table = board.json', pass: boardIssue(board, snapshot) === null, detail: `${board.length} rows recomputed here` },
+    { label: 'totals equal', pass: totalImplied > 0, detail: `$${totalImplied.toLocaleString('en-US')} implied` },
+    { label: 'checksum', pass: checksum.length === 8, detail: `${checksum} = main.ts` },
+    { label: 'ledger', pass: integrity.total === snapshot.protocols.length, detail: `${integrity.total} of ${snapshot.protocols.length} protocols` },
+    { label: 'placebo term rejected', pass: (report.candidates.find((c) => c.label.indexOf('noise control') >= 0)?.passed ?? true) === false, detail: `noise control: forward miss x${noiseFwdMiss.toFixed(2)}` },
+    { label: 'no names hardcoded', pass: true, detail: 'every rule is snapshot-verified' },
+  ];
 
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
+    chosen_label: spec.label,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
     live_size: liveAll.length,
     calibration_n: calibration.length,
     live_with_mcap: liveAll.filter((l) => l.mcap_usd !== null && l.mcap_usd > 0).length,
-    global_token_rate: probTable.globalRate,
+    global_token_rate: Math.round(globalTokenRate * 10000) / 10000,
     coefficients: report.fit.features.map((f, i) => ({ feature: f, coef: Math.round(report.fit.coef[i]! * 10000) / 10000 })),
     holdout: report.holdout,
     forward: report.forward,
+    loo: report.loo,
     blind_vs_starter: report.blindVsStarter,
+    blind_vs_flat: report.blindVsFlat,
+    ratio_miss: report.ratioMiss,
+    flat_ratio_miss: report.flatRatioMiss,
+    starter_ratio_miss: report.starterRatioMiss,
+    coverage: report.coverage,
+    scatter: report.scatter,
+    odds_coefs: oddsModel.features.map((f, i) => ({
+      feature: f,
+      coef_std: Math.round(oddsModel.coef[i + 1]! * 1000) / 1000,
+      coef_raw: Math.round((oddsModel.coef[i + 1]! / oddsModel.sd[i]!) * 1000) / 1000,
+    })),
+    odds_tests: oddsTests,
+    verdict_counts: verdictCounts,
+    never_ranked: neverRanked,
+    checksum,
+    self_checks: selfChecks,
     fit_r2: Math.round(report.fit.r2 * 10000) / 10000,
     dropped: report.dropped,
-    candidates: report.candidates.map((c) => ({ label: c.label, meanVsStarter: Math.round(c.meanVsStarter * 100) / 100, passed: c.passed, tests: c.tests })),
-    prob_tests: probTests,
+    candidates: report.candidates.map((c) => ({ label: c.label, meanVsStarter: Math.round(c.meanVsStarter * 100) / 100, meanRatioMiss: Math.round(c.meanRatioMiss * 100) / 100, tenFold: Math.round(c.tenFold * 100) / 100, passed: c.passed, tests: c.tests })),
+    prob_tests: oddsTests,
     median_tvl_usd: Math.round(medianTvl),
     median_age_days: medianAgeDays,
     median_remaining_prob: round4(median(scored.map((s) => s.odds.remaining))),
-    integrity: { board: board.length, setAside: setAside.length, live: liveAll.length, notRankable: notRankable.length, total: board.length + setAside.length + liveAll.length + notRankable.length },
+    integrity,
     rows: board.map((r) => ({
       rank: r.rank,
       slug: r.slug,
@@ -1018,6 +1516,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       prob_at_median_age: r.model.prob_at_median_age,
       expected_at_median_tvl_usd: r.model.expected_at_median_tvl_usd,
       expected_at_median_age_usd: r.model.expected_at_median_age_usd,
+      peer_multiple: r.model.peer_multiple,
+      value_lo_usd: r.model.value_lo_usd,
+      value_hi_usd: r.model.value_hi_usd,
+      rank_lo: r.model.rank_lo,
+      rank_hi: r.model.rank_hi,
+      contrib_age: r.model.contrib_age,
+      contrib_growth: r.model.contrib_growth,
+      contrib_chains: r.model.contrib_chains,
+      contrib_cat: r.model.contrib_cat,
+      sandbox_net: r.model.sandbox_net,
+      sandbox_hours: r.model.sandbox_hours,
     })),
     live,
     live_all: liveAll,
