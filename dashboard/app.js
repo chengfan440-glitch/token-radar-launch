@@ -1,5 +1,4 @@
-// Token Radar dashboard. Reads window.RADAR (beside dashboard/, from main.ts);
-// no network, no protocol name is special-cased.
+// Token Radar dashboard. Reads window.RADAR; no network, no name special-cased.
 (function () {
   'use strict';
 
@@ -183,8 +182,7 @@
     if (key === 'tvl') return r.tvl_usd;
     if (key === 'growth') return r.change_7d === null ? -Infinity : r.change_7d;
     if (key === 'age') return r.age_days === null ? Infinity : r.age_days;
-    if (key === 'prob') return r.token_probability;
-    if (key === 'fitted') return r.fitted_mcap_usd;
+    if (key === 'plan') return r.farm_cost_usd;
     if (key === 'net') return scenarioNet(r).perHour;
     if (key === 'verdict') return scenarioVerdict(r) === 'Farm' ? 3 : scenarioVerdict(r) === 'Watch' ? 2 : 1;
     return r.implied_value_usd;
@@ -210,6 +208,8 @@
     var s = scenarioNet(r);
     return s.perHour >= 20 ? 'Farm' : s.net > 0 ? 'Watch' : 'Skip';
   }
+  // Model plan hands-on: 5+15+10 min fixed, 10 min/week, 10 min to claim (hold is not work).
+  function planHours(r) { return (40 + 10 * Math.max(1, Math.ceil(r.hold_days / 7))) / 60; }
 
   function header() {
     return el('header', { class: 'top' },
@@ -359,11 +359,13 @@
         tdNum(fmtUsd(r.tvl_usd)),
         el('td', { class: 'num ' + growthClass, text: growth }),
         tdNum(fmtAge(r.age_days)),
-        tdNum((r.token_probability * 100).toFixed(0) + '%'),
-        tdNum(fmtUsd(r.fitted_mcap_usd)),
         el('td', null,
           el('div', { class: 'num gold', text: fmtUsd(r.implied_value_usd) }),
-          el('div', { class: 'sub', text: fmtUsd(r.value_lo_usd) + '–' + fmtUsd(r.value_hi_usd) })
+          el('div', { class: 'sub', text: 'fitted ' + fmtUsd(r.fitted_mcap_usd) + ' · ' + (r.token_probability * 100).toFixed(0) + '%' })
+        ),
+        el('td', { class: 'num' },
+          el('div', { text: '6 steps · $' + r.farm_cost_usd.toFixed(2) }),
+          el('div', { class: 'sub', text: planHours(r).toFixed(1) + ' h · ' + r.hold_days + ' d hold' })
         ),
         el('td', { class: 'num ' + (sn.perHour >= 0 ? 'pos' : 'neg'), text: (sn.perHour >= 0 ? '+' : '') + '$' + sn.perHour.toFixed(2) }),
         el('td', null, el('span', { class: 'badge verdict-' + sv.toLowerCase(), text: sv }))
@@ -373,16 +375,15 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest expected value first — select a row for its model breakdown, comparables and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest expected value first — Farm plan: steps, cost, hands-on time. Select a row for its breakdown.' }),
           el('thead', null, el('tr', null,
             sortHeader('rank', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
-            sortHeader('prob', 'Token prob.'),
-            sortHeader('fitted', 'Fitted mcap'),
             sortHeader('implied', 'Expected value'),
+            sortHeader('plan', 'Farm plan'),
             sortHeader('net', 'Net / h'),
             sortHeader('verdict', 'Verdict')
           )),
@@ -644,7 +645,7 @@
         )
       ),
       subP('Base rate on the same rows — Brier 0.247 / 0.248 / 0.321, log-loss 0.687 / 0.690 / 0.840. The adopted model: Brier 0.202 / 0.198 / 0.229, log-loss 0.591 / 0.582 / 0.657. The noise control (a random slug-hash feature added to the adopted model) changes nothing (Brier 0.202 / 0.198 / 0.228) — as a control should: it cannot help, and the value model\u2019s noise control fails catastrophically (forward miss x30.10), which is what a real test should do.'),
-      el('p', { html: '<b>Farm verdict.</b> Each row is judged on its net: expected farmer value assumes one farmer captures 0.1bp of the launch\u2019s expected value (a typical airdrop allocates a few percent of supply across thousands of wallets); cost is gas for the plan plus the T-bill return the farm capital would earn at 4% over the hold. Farm means expected value covers cost 10x or more, Thin 3–10x, Skip under 3x — the 3x bar is the model\u2019s own median blind error (~x3.4). The break-even share is the assumption-free number: the fraction of fitted market cap a farmer must receive to cover the cost. The cover’s Net/h and Verdict columns are a second, deposit-proportional sandbox with the same formula, live for the scenario above the board.' }),
+      el('p', { html: '<b>Farm verdict.</b> Each row is judged on its net: expected farmer value assumes one farmer captures 0.1bp of the launch\u2019s expected value (a typical airdrop allocates a few percent of supply across thousands of wallets); cost is gas for the plan plus the T-bill return the farm capital would earn at 4% over the hold. Farm means expected value covers cost 10x or more, Thin 3–10x, Skip under 3x — the 3x bar is the model\u2019s own median blind error (~x3.4). The break-even share is the assumption-free number: the fraction of fitted market cap a farmer must receive to cover the cost. The cover’s Net/h and Verdict columns are a second, deposit-proportional sandbox with the same formula, live for the scenario above the board. The cover’s Farm plan column is the model plan: steps, cost, hands-on time.' }),
       el('p', { html: '<b>Limits.</b> The snapshot records no token; it does not prove a protocol has none — a protocol may hold a token its DefiLlama record does not carry. Wrapped, staked and bridged products are set aside, not ranked: the board separates protocols whose token already trades from those still to come, and the set-aside list above names every protocol excluded that way, with its reason. Off-list rows are a third lane: a parent is named in DefiLlama’s record (the house rule’s own exclusion), so they are flagged and ranked without a discount — a discount would be a guess, not a fit. Nothing here predicts whether or when a token is issued.' })
     );
   }
@@ -659,6 +660,7 @@
     dialog.textContent = '';
     var steps = farmSteps(row);
     var comps = comparables(row);
+    function kv(l, v) { return dv(el('span', { text: l }), el('b', { class: 'num', text: v })); }
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
         el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + (row.watchlist ? '  ·  watchlist' : '') + (row.off_list ? '  ·  off-list' : '') + (row.caution ? '  ·  beyond peers' : '') }),
@@ -690,7 +692,15 @@
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       h3El('Farm verdict — ' + row.farm_verdict),
-      subP('Expected farmer value ' + fmtUsd(row.farm_expected_usd) + ' vs plan cost $' + row.farm_cost_usd.toFixed(2) + ' (' + row.farm_ratio.toFixed(1) + 'x) — net ' + (row.farm_net_usd >= 0 ? '+' : '') + '$' + row.farm_net_usd.toFixed(2) + '. Break-even: $' + (row.breakeven_share * 1e6).toFixed(2) + ' of airdrop per $1M of fitted value. Parking the $' + row.capital_usd + ' capital in T-bills at 4% for ' + row.hold_days + ' days returns $' + row.tbill_usd.toFixed(2) + '. Assumes one farmer captures 0.1bp of the launch\u2019s expected value; Farm needs 10x cost, Thin 3–10x, Skip under 3x (the model\u2019s median blind error is ~3x).')
+      subP('Expected farmer value ' + fmtUsd(row.farm_expected_usd) + ' vs plan cost $' + row.farm_cost_usd.toFixed(2) + ' (' + row.farm_ratio.toFixed(1) + 'x) — net ' + (row.farm_net_usd >= 0 ? '+' : '') + '$' + row.farm_net_usd.toFixed(2) + '. Break-even: $' + (row.breakeven_share * 1e6).toFixed(2) + ' of airdrop per $1M of fitted value. Parking the $' + row.capital_usd + ' capital in T-bills at 4% for ' + row.hold_days + ' days returns $' + row.tbill_usd.toFixed(2) + '. Assumes one farmer captures 0.1bp of the launch\u2019s expected value; Farm needs 10x cost, Thin 3–10x, Skip under 3x (the model\u2019s median blind error is ~3x).'),
+      el('div', { class: 'equation' },
+        kv('Gas', '$' + (row.farm_cost_usd - row.tbill_usd).toFixed(2)),
+        kv('T-bill', '$' + row.tbill_usd.toFixed(2)),
+        kv('Expected value', fmtUsd(row.farm_expected_usd)),
+        el('div', { class: 'total' }, el('span', { text: 'Net' }), el('b', { class: 'num', text: (row.farm_net_usd >= 0 ? '+' : '') + '$' + row.farm_net_usd.toFixed(2) })),
+        kv('Hands-on', planHours(row).toFixed(1) + ' h'),
+        kv('Net per hour', '$' + (row.farm_net_usd / planHours(row)).toFixed(2))
+      )
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       h3El('Farm plan — $' + row.capital_usd + ' capital, hold ' + row.hold_days + ' days'),
@@ -701,6 +711,18 @@
         return el('li', null, bEl(action), el('span', { class: 'cost', text: tail }));
       }))
     ));
+    if (row.sandbox_net && row.sandbox_net.length === 9) {
+      dialog.appendChild(dsec(
+        h3El('Net at other sizes'),
+        subP('Net over 8 weeks after $3.10 gas and the 4% T-bill return — the live-scenario formula, at three deposits and three airdrop shares.'),
+        el('table', { class: 'ev' },
+          el('thead', null, el('tr', null, ['Deposit', '5%', '10%', '20%'].map(thCol))),
+          el('tbody', null, [1000, 5000, 25000].map(function (d, i) {
+            return el('tr', null, el('td', null, bEl('$' + d.toLocaleString('en-US'))), row.sandbox_net.slice(i * 3, i * 3 + 3).map(function (n) { return tdNum((n >= 0 ? '+$' : '−$') + Math.abs(n).toFixed(2)); }));
+          }))
+        )
+      ));
+    }
     dialog.appendChild(el('section', { class: 'detail-section' },
       h3El('Nearest launched comparables'),
       subP('Three launched protocols in the same category (filled from other categories when fewer exist) with the closest TVL, and their market-cap-to-TVL ratio. Each one is marked with the validation half it fell in: half B rows were held out when the fit on half A was tested.'),
