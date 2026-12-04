@@ -234,7 +234,7 @@
     });
     return el('section', { class: 'lede' },
       el('h1', { text: 'Pre-token protocols, ranked by expected launch value' }),
-      el('p', { text: 'Expected value = fitted market cap x remaining-launch probability. One log-log size curve on launched protocols; a logistic launch-odds model that falls with age. Board: watchlist ' + DATA.watchlist_size + ' ($50M+ TVL, no token on record) + ' + DATA.early_below_floor_size + ' early below that floor + ' + DATA.off_list_size + ' off-list (a parent is named in DefiLlama’s record — the house rule’s own exclusion; ranked because the watchlist is a floor, not a ceiling).' }),
+      el('p', { text: 'Expected value = fitted market cap x remaining-launch probability: one log-log size curve on launched protocols, one logistic launch-odds model. Board: ' + DATA.watchlist_size + ' watchlist ($50M+ TVL, no token on record) + ' + DATA.early_below_floor_size + ' early + ' + DATA.off_list_size + ' off-list — the watchlist is a floor, not a ceiling.' }),
       el('div', { class: 'kpi-grid' },
         el('div', { class: 'kpi' },
           el('div', { class: 'kpi-label', text: 'Blind miss, leave-one-out' }),
@@ -270,7 +270,7 @@
   function controls() {
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
     var chains = Array.from(new Set(DATA.rows.reduce(function (acc, r) { return acc.concat(r.chains || []); }, []))).sort();
-    var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
+    var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name or chain', value: state.q, 'aria-label': 'Search the board' });
     search.addEventListener('input', function () { state.q = search.value; writeHash(); render(); });
     var catSel = el('select', { id: 'category', 'aria-label': 'Filter by category' },
       el('option', { value: 'all', text: 'All categories' }),
@@ -297,12 +297,12 @@
       [['all', 'All verdicts'], ['Farm', 'Farm'], ['Watch', 'Watch'], ['Skip', 'Skip']].map(function (o) { return el('option', { value: o[0], text: o[1], selected: o[0] === state.verdict ? 'selected' : null }); }));
     return el('div', null,
       el('div', { class: 'controls' },
-        field(el('label', { for: 'q', text: 'Search' }), search),
-        field(el('label', { for: 'category', text: 'Category' }), catSel),
-        field(el('label', { for: 'chain', text: 'Chain' }), chainSel),
+        search,
+        catSel,
+        chainSel,
         el('label', { class: 'toggle', for: 'watch' }, watchBox, 'Watchlist only'),
         el('label', { class: 'toggle', for: 'offlist' }, offBox, 'Off-list only'),
-        field(subSpan('Token status'), el('div', { class: 'tabs' }, pre, live)),
+        el('div', { class: 'tabs' }, pre, live),
         el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : (DATA.live_all || DATA.live).length + ' live-token protocols' })
       ),
       el('div', { class: 'controls scenario' },
@@ -310,7 +310,7 @@
         scenSelect('Drop to users', [0.05, 0.10, 0.20], state.drop, function (v) { return Math.round(v * 100) + '%'; }, function (v) { state.drop = v; }),
         scenSelect('Horizon', [4, 8, 26], state.weeks, function (v) { return v + ' weeks'; }, function (v) { state.weeks = v; }),
         field(labEl('Verdict (live scenario)'), verdictSel),
-        subSpan('Net/h and Verdict are live for this scenario: Farm clears $20/h after gas and the 4% T-bill, Watch nets above $0. The model’s own $150-plan verdict is in the detail view.')
+        subSpan('Net/h and Verdict are live: Farm ≥ $20/h after gas + 4% T-bill; Watch nets > $0.')
       )
     );
   }
@@ -332,7 +332,6 @@
         el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; state.chain = 'all'; state.watch = false; state.offList = false; state.verdict = 'all'; writeHash(); render(); } })
       ));
     }
-    var max = Math.max.apply(null, list.map(function (r) { return r.implied_value_usd; })) || 1;
     var tbody = el('tbody');
     list.forEach(function (r) {
       var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
@@ -350,23 +349,22 @@
           el('div', { class: 'name-line' },
             bEl(r.name),
             r.watchlist ? el('span', { class: 'badge watch', text: 'watchlist' }) : null,
-            r.off_list ? el('span', { class: 'badge off-list', text: 'off-list' }) : null,
-            r.caution ? el('span', { class: 'badge caution', text: 'beyond peers' }) : null
+            r.off_list ? el('span', { class: 'badge off-list', text: 'off-list' }) : null
           ),
-          subSpan((r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain'))
+          el('div', { class: 'sub' },
+            el('span', { text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }),
+            r.caution ? el('span', { class: 'badge caution', text: 'beyond peers' }) : null
+          )
         )),
         tdNum(fmtUsd(r.tvl_usd)),
         el('td', { class: 'num ' + growthClass, text: growth }),
         tdNum(fmtAge(r.age_days)),
         tdNum((r.token_probability * 100).toFixed(0) + '%'),
         tdNum(fmtUsd(r.fitted_mcap_usd)),
-        el('td', null, el('div', { class: 'implied' },
-          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
-          el('div', null,
-            el('span', { class: 'num gold', text: fmtUsd(r.implied_value_usd) }),
-            el('div', { class: 'sub', text: fmtUsd(r.value_lo_usd) + '–' + fmtUsd(r.value_hi_usd) })
-          )
-        )),
+        el('td', null,
+          el('div', { class: 'num gold', text: fmtUsd(r.implied_value_usd) }),
+          el('div', { class: 'sub', text: fmtUsd(r.value_lo_usd) + '–' + fmtUsd(r.value_hi_usd) })
+        ),
         el('td', { class: 'num ' + (sn.perHour >= 0 ? 'pos' : 'neg'), text: (sn.perHour >= 0 ? '+' : '') + '$' + sn.perHour.toFixed(2) }),
         el('td', null, el('span', { class: 'badge verdict-' + sv.toLowerCase(), text: sv }))
       );
@@ -375,7 +373,7 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest expected value first. Net/h and Verdict are live for the scenario above. Select a row for its model breakdown, comparables and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest expected value first — select a row for its model breakdown, comparables and farm plan.' }),
           el('thead', null, el('tr', null,
             sortHeader('rank', 'Rank'),
             sortHeader('name', 'Protocol'),
@@ -491,11 +489,13 @@
       '<text x="10" y="14" fill="#93a5b1" font-size="11">actual log10 mcap</text>' + dots + '</svg>';
   }
 
-  // The blind-test evidence, on the cover; full candidate tables stay below.
+  // The blind-test evidence, on the cover, in one compact band; the full
+  // candidate tables and the fit scatter stay in the model panel below.
   function evidenceBlock() {
     var fm = DATA.flat_ratio_miss, sm = DATA.starter_ratio_miss, cov = DATA.coverage;
     var chosen = DATA.candidates.filter(function (c) { return c.label === DATA.chosen_label; })[0];
     var rival = DATA.candidates.filter(function (c) { return c.label !== DATA.chosen_label && c.label.indexOf('noise') < 0; }).sort(function (a, b) { return a.meanRatioMiss - b.meanRatioMiss; })[0];
+    var cat = DATA.candidates.filter(function (c) { return c.label === 'category k=64 x (1 + growth)'; })[0];
     var noise = DATA.candidates.filter(function (c) { return c.label.indexOf('noise control') >= 0; })[0];
     var mean4 = function (t) { return (t.loo + t.ab + t.ba + t.fwd) / 4; };
     function missRow(label, loo, fwd, mean, verdict) {
@@ -510,39 +510,40 @@
       el('tbody', null,
         chosen ? missRow(DATA.chosen_label, chosen.tests[0].ratioMiss, chosen.tests[3].ratioMiss, chosen.meanRatioMiss, 'kept') : null,
         rival ? missRow(rival.label, rival.tests[0].ratioMiss, rival.tests[3].ratioMiss, rival.meanRatioMiss, 'not kept') : null,
+        cat ? missRow('category k=64', cat.tests[0].ratioMiss, cat.tests[3].ratioMiss, cat.meanRatioMiss, 'not kept') : null,
         missRow('flat median multiple', fm.loo, fm.fwd, mean4(fm), 'baseline'),
         missRow('kit starter', sm.loo, sm.fwd, mean4(sm), 'baseline'),
         noise ? missRow('noise control', noise.tests[0].ratioMiss, noise.tests[3].ratioMiss, noise.meanRatioMiss, 'must not help') : null
       ));
     var odds = DATA.odds_tests || [];
-    var adopted = odds.filter(function (t) { return t.kept && t.label.indexOf('adopted') >= 0; })[0];
-    var base = odds.filter(function (t) { return t.label === 'base rate'; })[0];
-    var firstKept = odds.filter(function (t) { return t.kept; })[0];
-    var oddsNoise = odds.filter(function (t) { return t.label.indexOf('noise control') >= 0; })[0];
-    function oddsRow(t, verdict) {
+    function oddsRow(t) {
+      var label = t.label;
+      if (label === '+ age + growth + chains') label = '+ age, growth, chains';
+      else if (label === '+ category offset (adopted)') label = '+ category offset';
+      else if (label.indexOf('noise control') >= 0) label = 'noise control';
+      var verdict = t.label.indexOf('noise') >= 0 ? 'must not help' : t.label.indexOf('(adopted)') >= 0 ? 'adopted' : t.kept ? 'kept' : null;
       return el('tr', null,
-        el('td', null, bEl(t.label), verdict ? el('span', { class: 'badge verdict-farm', text: ' ' + verdict }) : null),
+        el('td', null, bEl(label), verdict ? el('span', { class: 'badge verdict-farm', text: ' ' + verdict }) : null),
         tdNum(t.brierAb.toFixed(3)),
         tdNum(t.brierBa.toFixed(3)),
         tdNum(t.brierFwd.toFixed(3)));
     }
     var oddsTable = el('table', { class: 'ev' },
-      el('thead', null, el('tr', null, thCol('Launch odds term'), thCol('Brier A→B'), thCol('Brier B→A'), thCol('Brier forward'))),
+      el('thead', null, el('tr', null, thCol('Launch odds term'), thCol('A→B'), thCol('B→A'), thCol('Forward'))),
+      el('tbody', null, odds.map(oddsRow)));
+    function pct(n) { return Math.round(n * 100) + '%'; }
+    var rangeTable = el('table', { class: 'ev' },
+      el('thead', null, el('tr', null, thCol('Printed range check'), thCol('Leave-one-out'), thCol('Walk-forward'))),
       el('tbody', null,
-        base ? oddsRow(base, null) : null,
-        firstKept && firstKept !== adopted ? oddsRow(firstKept, 'kept') : null,
-        adopted ? oddsRow(adopted, 'kept') : null,
-        oddsNoise ? oddsRow(oddsNoise, 'must not help') : null
+        el('tr', null, el('td', null, bEl('inside printed range (stated 50%)')), tdNum(pct(cov.looWithinMiss)), tdNum(pct(cov.fwdWithinMiss))),
+        el('tr', null, el('td', null, bEl('inside squared range (stated 80%)')), tdNum(pct(cov.looWithinMissSq)), tdNum(pct(cov.fwdWithinMissSq)))
       ));
     return el('section', { class: 'panel evidence' },
-      h2El('Out-of-sample evidence, on the cover'),
       el('div', { class: 'evidence-grid' },
-        dv(h3El('Fitted value: median miss'), wrap(valueTable),
-          subP('A term is kept only if it beats logTVL-only on all four blind tests.')),
-        dv(h3El('Launch odds: Brier score'), wrap(oddsTable),
-          subP('Lower is better. The adopted model beats the base rate on every test; the noise control cannot help.')),
-        dv(h3El('Blind price vs market cap'), el('div', { html: scatterSvg() }),
-          subP('Leave-one-out fitted vs actual, log scale; the line is exact. Range honesty: ' + Math.round(cov.looWithinMiss * 100) + '% of real caps fall inside the printed range leave-one-out and ' + Math.round(cov.fwdWithinMiss * 100) + '% walk-forward (stated 50%); inside the squared range, ' + Math.round(cov.looWithinMissSq * 100) + '% and ' + Math.round(cov.fwdWithinMissSq * 100) + '% (stated 80%).'))
+        dv(h3El('Fitted value: median miss'), wrap(valueTable)),
+        dv(h3El('Launch odds: Brier score'), wrap(oddsTable)),
+        dv(h3El('Is the printed range honest?'), wrap(rangeTable),
+          subP('Blind fitted vs actual scatter is in the model panel below.'))
       )
     );
   }
