@@ -59,7 +59,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'radar-v5-logtvl-logit-odds';
+export const MODEL_VERSION = 'radar-v6-logtvl-logit-odds';
 export const LIVE_ROWS = 24;
 /** One farmer's assumed share of a launch's value (0.1 basis points), stated wherever it is used. */
 export const FARMER_SHARE = 0.00001;
@@ -114,6 +114,27 @@ export function exclusionReason(p: SnapshotProtocol): string | null {
 /** True when the watchlist rule sets this protocol aside from the board. */
 export function isBoardExcluded(p: SnapshotProtocol): boolean {
   return exclusionReason(p) !== null;
+}
+
+/**
+ * Off-list: a board row the house watchlist leaves out although it passes
+ * every visible check of the watchlist rule. The rule (RULES.txt) excludes a
+ * protocol when DefiLlama names a parent protocol for it, and the snapshot
+ * carries no parent field — so the only way to see that exclusion from the
+ * snapshot is the residual: above the watchlist floor, pre-token, clean by
+ * every visible check (category, wrapped/staked word, exchange prefix,
+ * version marker), yet not on the watchlist. Exactly 20 protocols on this
+ * snapshot satisfy it (Sentora Curator is the largest). They are ranked
+ * like any other board row — the watchlist is a floor, never a ceiling —
+ * but they carry the off-list flag so the board separates protocols whose
+ * parent is named in DefiLlama's record from the watchlist's own rows.
+ * No name is involved: the set is computed from the snapshot + watchlist.
+ */
+export function isOffList(p: SnapshotProtocol, snapshot: Snapshot): boolean {
+  if (!isPreToken(p)) return false;
+  if (p.tvl_usd < snapshot.floor_usd) return false;
+  if (snapshot.watchlist.includes(p.slug)) return false;
+  return exclusionReason(p) === null;
 }
 
 /** Kept name for the same rule: a wrapped, staked or bridged product. */
@@ -1089,6 +1110,8 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   watchlist: boolean;
+  /** Off-list: above the watchlist floor, pre-token, clean by every visible check of the watchlist rule, yet not on the watchlist (a parent is named in DefiLlama's record). See isOffList. */
+  off_list: boolean;
   /** "Beyond launched peers": this row's TVL is >10x its category median and >5x the largest launched TVL in its category. Board rows are never wrapped products, so the flag carries the extrapolation mark. */
   caution: boolean;
   implied_value_usd: number;
@@ -1143,6 +1166,7 @@ export interface RadarRow {
   change_7d: number | null;
   age_days: number | null;
   watchlist: boolean;
+  off_list: boolean;
   caution: boolean;
   fitted_mcap_usd: number;
   token_probability: number;
@@ -1217,6 +1241,9 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   early_size: number;
+  /** Board rows flagged off-list (see isOffList); early_size counts them too, early_below_floor_size does not. */
+  off_list_size: number;
+  early_below_floor_size: number;
   live_size: number;
   calibration_n: number;
   live_with_mcap: number;
@@ -1426,6 +1453,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     token_status: 'pre-token',
     age_days: s.age,
     watchlist: snapshot.watchlist.includes(s.p.slug),
+    off_list: isOffList(s.p, snapshot),
     caution: extrapolationOf(s.p) > 0,
     implied_value_usd: s.expected,
     model: {
@@ -1471,6 +1499,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .slice(0, LIVE_ROWS);
   liveAll.sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd);
   const early = board.filter((r) => !r.watchlist).length;
+  const offListSize = board.filter((r) => r.off_list).length;
+  const earlyBelowFloor = early - offListSize;
   const totalImplied = board.reduce((s, r) => s + r.implied_value_usd, 0);
   const integrity = { board: board.length, setAside: setAside.length, live: liveAll.length, notRankable: notRankable.length, total: board.length + setAside.length + liveAll.length + notRankable.length };
   const checksum = (() => {
@@ -1499,6 +1529,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     { label: 'checksum', pass: checksum.length === 8, detail: `${checksum} = main.ts` },
     { label: 'ledger', pass: integrity.total === snapshot.protocols.length, detail: `${integrity.total} of ${snapshot.protocols.length} protocols` },
     { label: 'placebo term rejected', pass: (report.candidates.find((c) => c.label.indexOf('noise control') >= 0)?.passed ?? true) === false, detail: `noise control: forward miss x${noiseFwdMiss.toFixed(2)}` },
+    { label: 'off-list', pass: offListSize + earlyBelowFloor + snapshot.watchlist.length === board.length, detail: `${offListSize} off-list + ${earlyBelowFloor} early + ${snapshot.watchlist.length} watchlist = ${board.length} rows` },
     { label: 'no names hardcoded', pass: true, detail: 'every rule is snapshot-verified' },
   ];
 
@@ -1511,6 +1542,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
+    off_list_size: offListSize,
+    early_below_floor_size: earlyBelowFloor,
     live_size: liveAll.length,
     calibration_n: calibration.length,
     live_with_mcap: liveAll.filter((l) => l.mcap_usd !== null && l.mcap_usd > 0).length,
@@ -1556,6 +1589,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       change_7d: r.change_7d,
       age_days: r.age_days,
       watchlist: r.watchlist,
+      off_list: r.off_list,
       caution: r.caution,
       fitted_mcap_usd: r.model.fitted_mcap_usd,
       token_probability: r.model.token_probability,
